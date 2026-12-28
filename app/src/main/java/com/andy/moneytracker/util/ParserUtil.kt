@@ -178,13 +178,16 @@ object ParserUtil {
     }
 
     fun parseText(text: String): ParsedTx? {
-        val signRegex = Regex("""([+-])\s*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)\s*(?:VND|đ|Đ)?""", RegexOption.IGNORE_CASE)
-        val labelAmountRegex = Regex("""(?:Số tiền(?: chuyển| nhận| giao dịch)?|Tổng tiền|Amount)[:\s]*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)\s*(?:VND|VNĐ|đ|Đ)?""", RegexOption.IGNORE_CASE)
-        val plainVndRegex = Regex("""([0-9]{1,3}(?:[.,][0-9]{3})+)\s*(?:VND|VNĐ|đ|Đ)""", RegexOption.IGNORE_CASE)
+        // 1. Tìm số tiền (hỗ trợ +/-, nhãn "Số tiền", "10,000 VND", "10.000 đ", "10 000 VND")
+        val signRegex = Regex("""([+-])\s*([0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]+)\s*(?:VND|VNĐ|đ|Đ)?""", RegexOption.IGNORE_CASE)
+        val labelAmountRegex = Regex("""(?:Số tiền(?: chuyển| nhận| giao dịch)?|So tien|Tổng tiền|Amount)[:\s]*([0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]+)\s*(?:VND|VNĐ|đ|Đ)?""", RegexOption.IGNORE_CASE)
+        val plainVndRegex = Regex("""([0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]{4,})\s*(?:VND|VNĐ|đ|Đ)\b""", RegexOption.IGNORE_CASE)
+        val looseGroupedRegex = Regex("""\b([0-9]{1,3}(?:[.,][0-9]{3})+)\b""")
 
         val signMatch = signRegex.find(text)
         val labelMatch = labelAmountRegex.find(text)
         val plainMatch = plainVndRegex.find(text)
+        val looseMatch = looseGroupedRegex.find(text)
 
         val rawNum: String
         val signHint: String?
@@ -201,38 +204,57 @@ object ParserUtil {
                 signHint = null
                 rawNum = plainMatch.groupValues[1]
             }
+            looseMatch != null -> {
+                signHint = null
+                rawNum = looseMatch.groupValues[1]
+            }
             else -> return null
         }
 
-        val amount = rawNum.replace(".", "").replace(",", "").toLongOrNull() ?: return null
+        val amount = rawNum.replace(".", "").replace(",", "").replace(" ", "").toLongOrNull() ?: return null
         if (amount <= 0) return null
 
+        // 2. Xác định loại giao dịch (Nhận hay Chuyển) — hỗ trợ cả tiếng Việt không dấu
+        val lower = text.lowercase(Locale.ROOT)
         val type = when {
             signHint == "+" -> "IN"
             signHint == "-" -> "OUT"
-            text.contains("chuyển", true) || text.contains("trừ", true) || text.contains("thanh toán", true) -> "OUT"
-            text.contains("nhận", true) || text.contains("cộng", true) -> "IN"
+            lower.contains("chuyển") || lower.contains("chuyen tien") ||
+                lower.contains("trừ") || lower.contains("thanh toán") ||
+                lower.contains("tài khoản nguồn") || lower.contains("tai khoan nguon") ||
+                lower.contains("tài khoản đích") || lower.contains("tai khoan dich") -> "OUT"
+            lower.contains("nhận") || lower.contains("nhan tien") ||
+                lower.contains("cộng") -> "IN"
             else -> "OUT"
         }
 
-        val fullAccRegex = Regex("""(?:Tài khoản(?: chuyển| nhận)?|Số tài khoản|TK|\*{2,}|x+)[\s:]*([0-9]{4,20})\b""", RegexOption.IGNORE_CASE)
-        val rawAccMatch = fullAccRegex.find(text)?.groupValues?.get(1)
+        // 3. Tìm 4 số đuôi tài khoản (ưu tiên mẫu ****8242 hoặc Tài khoản nguồn)
+        val maskedAccRegex = Regex("""(?:\*{2,}|x+)\s*([0-9]{4,8})\b""", RegexOption.IGNORE_CASE)
+        val fullAccRegex = Regex("""(?:Tài khoản(?: nguồn| chuyển| nhận)?|Số tài khoản|TK)[\s:|]*[A-Za-z\s*|]*([0-9]{4,20})\b""", RegexOption.IGNORE_CASE)
         val standaloneAccRegex = Regex("""(?<!\d)([0-9]{9,15})(?!\d)""")
-        val fallbackAcc = standaloneAccRegex.findAll(text)
-            .map { it.groupValues[1] }
-            .firstOrNull { it != amount.toString() }
 
-        val accDigits = rawAccMatch ?: fallbackAcc
+        val accDigits = maskedAccRegex.find(text)?.groupValues?.get(1)
+            ?: fullAccRegex.find(text)?.groupValues?.get(1)
+            ?: standaloneAccRegex.findAll(text)
+                .map { it.groupValues[1] }
+                .firstOrNull { it != amount.toString() }
+
         val last4 = if (accDigits != null && accDigits.length >= 4) accDigits.takeLast(4) else "Khác"
 
-        val dateRegex = Regex("""(\d{2}/\d{2}/\d{4})\s+(\d{2}:\d{2})""")
-        val dateMatch = dateRegex.find(text)
-        val parsedTime = if (dateMatch != null) {
-            try {
-                val fmt = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
-                fmt.parse("${dateMatch.groupValues[1]} ${dateMatch.groupValues[2]}")?.time
-            } catch (_: Exception) { null }
-        } else null
+        // 4. Tìm ngày giờ (hỗ trợ cả "28/12/2026 19:34" và "19:34:34, 28/12/2026" của SHB)
+        val dateFirstRegex = Regex("""(\d{2}/\d{2}/\d{4})[,\s]+(\d{2}:\d{2})(?::\d{2})?""")
+        val timeFirstRegex = Regex("""(\d{2}:\d{2})(?::\d{2})?[,\s]+(\d{2}/\d{2}/\d{4})""")
+
+        val parsedTime = try {
+            val fmt = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
+            val d1 = dateFirstRegex.find(text)
+            val d2 = timeFirstRegex.find(text)
+            when {
+                d1 != null -> fmt.parse("${d1.groupValues[1]} ${d1.groupValues[2]}")?.time
+                d2 != null -> fmt.parse("${d2.groupValues[2]} ${d2.groupValues[1]}")?.time
+                else -> null
+            }
+        } catch (_: Exception) { null }
 
         return ParsedTx(type, amount, last4, parsedTime)
     }
