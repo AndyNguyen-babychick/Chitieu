@@ -65,6 +65,17 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 MainScreen(
+                    val scope = rememberCoroutineScope()
+    // ... trong Box { when (selectedTab) { ... } }
+            when (selectedTab) {
+                0 -> GroupedTransactionTab(inList, Color(0xFF2E7D32)) { tx ->
+                    scope.launch(Dispatchers.IO) { db.transactionDao().delete(tx) }
+                }
+                1 -> GroupedTransactionTab(outList, Color(0xFFC62828)) { tx ->
+                    scope.launch(Dispatchers.IO) { db.transactionDao().delete(tx) }
+                }
+                2 -> SummaryTab(allList)
+            }
                     db = db,
                     pendingTx = pendingCameraTx.value,
                     onConfirmPending = { tx ->
@@ -276,7 +287,87 @@ fun MainScreen(
     ) { padding ->
         Box(modifier = Modifier.padding(padding).fillMaxSize()) {
             when (selectedTab) {
-                0 -> GroupedTransactionTab(inList, Color(0xFF2E7D32))
+                0 -> @OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GroupedTransactionTab(
+    transactions: List<Transaction>,
+    color: Color,
+    onDelete: (Transaction) -> Unit
+) {
+    val grouped = transactions.groupBy { it.accountLast4 }
+    var previewImagePath by remember { mutableStateOf<String?>(null) }
+
+    LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        grouped.forEach { (last4, items) ->
+            val groupTotal = items.sumOf { it.amount }
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("TK đuôi: *$last4", fontWeight = FontWeight.Bold)
+                        Text(ParserUtil.formatVnd(groupTotal), color = color, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            items(items, key = { it.id }) { tx ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { if (tx.imagePath != null) previewImagePath = tx.imagePath }
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(ParserUtil.formatVnd(tx.amount), color = color, fontWeight = FontWeight.SemiBold)
+                                Text(SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date(tx.timestamp)), style = MaterialTheme.typography.bodySmall)
+                            }
+                            Text(tx.rawContent, maxLines = 2, style = MaterialTheme.typography.bodySmall)
+                            if (tx.imagePath != null) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    "📎 Đã lưu ảnh (Bấm để xem)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        IconButton(onClick = { onDelete(tx) }) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = "Xóa giao dịch",
+                                tint = Color(0xFFB71C1C)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (previewImagePath != null) {
+        val bmp = remember(previewImagePath) { BitmapFactory.decodeFile(previewImagePath) }
+        AlertDialog(
+            onDismissRequest = { previewImagePath = null },
+            title = { Text("Ảnh giao dịch đã lưu") },
+            text = {
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Ảnh bill",
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)
+                    )
+                } else {
+                    Text("Không tìm thấy file ảnh.")
+                }
+            },
+            confirmButton = { TextButton(onClick = { previewImagePath = null }) { Text("Đóng") } }
+        )
+    }
+}
                 1 -> GroupedTransactionTab(outList, Color(0xFFC62828))
                 2 -> SummaryTab(allList)
             }
@@ -284,7 +375,77 @@ fun MainScreen(
     }
 
     if (showBankDialog) {
-        BankSelectorDialog(onDismiss = { showBankDialog = false })
+        @Composable
+fun BankSelectorDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val pm = context.packageManager
+    var searchQuery by remember { mutableStateOf("") }
+    var allowed by remember { mutableStateOf(ParserUtil.getAllowedBanks(context)) }
+
+    val allApps = remember {
+        pm.getInstalledApplications(PackageManager.GET_META_DATA)
+            .filter { pm.getLaunchIntentForPackage(it.packageName) != null }
+            .map { app -> Triple(app.packageName, pm.getApplicationLabel(app).toString(), app) }
+    }
+
+    val filteredSortedApps = remember(searchQuery, allowed) {
+        allApps
+            .filter { it.second.contains(searchQuery, ignoreCase = true) || it.first.contains(searchQuery, ignoreCase = true) }
+            .sortedWith(compareByDescending<Triple<String, String, android.content.pm.ApplicationInfo>> { allowed.contains(it.first) }.thenBy { it.second })
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Chọn app ngân hàng đọc thông báo") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Tìm tên app (VD: HDBank, MB, VCB...)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                LazyColumn(modifier = Modifier.height(320.dp)) {
+                    items(filteredSortedApps, key = { it.first }) { (pkg, label, appInfo) ->
+                        val checked = allowed.contains(pkg)
+                        val iconBmp = remember(pkg) {
+                            try {
+                                val drawable = pm.getApplicationIcon(appInfo)
+                                val bmp = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+                                val canvas = android.graphics.Canvas(bmp)
+                                drawable.setBounds(0, 0, canvas.width, canvas.height)
+                                drawable.draw(canvas)
+                                bmp.asImageBitmap()
+                            } catch (e: Exception) {
+                                null
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(checked = checked, onCheckedChange = {
+                                ParserUtil.toggleBank(context, pkg, it)
+                                allowed = ParserUtil.getAllowedBanks(context)
+                            })
+                            if (iconBmp != null) {
+                                Image(
+                                    bitmap = iconBmp,
+                                    contentDescription = label,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text(label, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Xong") } }
+    )
+}
     }
 
     // Hộp thoại kiểm tra & xác nhận ảnh chụp từ Camera

@@ -1,12 +1,21 @@
 package com.andy.moneytracker.util
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
 import java.text.NumberFormat
+import java.text.SimpleDateFormat
 import java.util.Locale
 
-data class ParsedTx(val type: String, val amount: Long, val accountLast4: String)
+data class ParsedTx(
+    val type: String,
+    val amount: Long,
+    val accountLast4: String,
+    val timestamp: Long? = null
+)
 
 object ParserUtil {
     private const val PREF_NAME = "bank_prefs"
@@ -24,27 +33,64 @@ object ParserUtil {
         prefs.edit().putStringSet(KEY_ALLOWED_BANKS, current).apply()
     }
 
-    // Bóc tách số tiền +/-, loại giao dịch và 4 số đuôi tài khoản
     fun parseText(text: String): ParsedTx? {
-        val amountRegex = Regex("""([+-])\s*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)\s*(?:VND|đ|Đ)?""", RegexOption.IGNORE_CASE)
-        val match = amountRegex.find(text) ?: return null
+        // 1. Tìm số tiền (hỗ trợ cả có +/- và không có +/- như "1,421,000 VND")
+        val signRegex = Regex("""([+-])\s*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)\s*(?:VND|đ|Đ)?""", RegexOption.IGNORE_CASE)
+        val labelAmountRegex = Regex("""(?:Số tiền(?: chuyển| nhận| giao dịch)?|Tổng tiền|Amount)[:\s]*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)\s*(?:VND|VNĐ|đ|Đ)?""", RegexOption.IGNORE_CASE)
+        val plainVndRegex = Regex("""([0-9]{1,3}(?:[.,][0-9]{3})+)\s*(?:VND|VNĐ|đ|Đ)""", RegexOption.IGNORE_CASE)
 
-        val sign = match.groupValues[1]
-        val rawNum = match.groupValues[2].replace(".", "").replace(",", "")
-        val amount = rawNum.toLongOrNull() ?: return null
-        if (amount <= 0) return null
+        val signMatch = signRegex.find(text)
+        val labelMatch = labelAmountRegex.find(text)
+        val plainMatch = plainVndRegex.find(text)
 
-        val type = when {
-            sign == "+" || text.contains("nhận", true) || text.contains("cộng", true) -> "IN"
-            sign == "-" || text.contains("trừ", true) || text.contains("chuyển", true) -> "OUT"
-            else -> if (sign == "+") "IN" else "OUT"
+        val rawNum: String
+        val signHint: String?
+        when {
+            signMatch != null -> {
+                signHint = signMatch.groupValues[1]
+                rawNum = signMatch.groupValues[2]
+            }
+            labelMatch != null -> {
+                signHint = null
+                rawNum = labelMatch.groupValues[1]
+            }
+            plainMatch != null -> {
+                signHint = null
+                rawNum = plainMatch.groupValues[1]
+            }
+            else -> return null
         }
 
-        // Tìm 4 số đuôi tài khoản (vd: TK 1234, ****5678, x9999)
-        val accRegex = Regex("""(?:TK|tài khoản|\*{2,}|x+)[\s:]*([0-9]{4})\b""", RegexOption.IGNORE_CASE)
-        val last4 = accRegex.find(text)?.groupValues?.get(1) ?: "Khác"
+        val amount = rawNum.replace(".", "").replace(",", "").toLongOrNull() ?: return null
+        if (amount <= 0) return null
 
-        return ParsedTx(type, amount, last4)
+        // 2. Xác định loại giao dịch (Nhận hay Chuyển)
+        val type = when {
+            signHint == "+" -> "IN"
+            signHint == "-" -> "OUT"
+            text.contains("chuyển", true) || text.contains("trừ", true) || text.contains("thanh toán", true) -> "OUT"
+            text.contains("nhận", true) || text.contains("cộng", true) -> "IN"
+            else -> "OUT"
+        }
+
+        // 3. Tìm 4 số đuôi tài khoản (hỗ trợ "Tài khoản chuyển: 0942048242", "TK 1234", "****5678")
+        val fullAccRegex = Regex("""(?:Tài khoản(?: chuyển| nhận)?|Số tài khoản|TK|\*{2,}|x+)[\s:]*([0-9]{4,20})\b""", RegexOption.IGNORE_CASE)
+        val accDigits = fullAccRegex.find(text)?.groupValues?.get(1)
+        val last4 = if (accDigits != null && accDigits.length >= 4) accDigits.takeLast(4) else "Khác"
+
+        // 4. Tìm ngày giờ giao dịch (vd: 18/12/2026 11:05)
+        val dateRegex = Regex("""(\d{2}/\d{2}/\d{4})\s+(\d{2}:\d{2})""")
+        val dateMatch = dateRegex.find(text)
+        val parsedTime = if (dateMatch != null) {
+            try {
+                val fmt = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
+                fmt.parse("${dateMatch.groupValues[1]} ${dateMatch.groupValues[2]}")?.time
+            } catch (e: Exception) {
+                null
+            }
+        } else null
+
+        return ParsedTx(type, amount, last4, parsedTime)
     }
 
     fun computeSha256(inputStream: InputStream): String {
@@ -61,10 +107,11 @@ object ParserUtil {
         val nf = NumberFormat.getNumberInstance(Locale("vi", "VN"))
         return "${nf.format(amount)} đ"
     }
-fun saveImageFromUri(context: Context, uri: android.net.Uri, hash: String): String? {
+
+    fun saveImageFromUri(context: Context, uri: Uri, hash: String): String? {
         return try {
-            val dir = java.io.File(context.filesDir, "receipts").apply { mkdirs() }
-            val file = java.io.File(dir, "tx_${hash.take(12)}_${System.currentTimeMillis()}.jpg")
+            val dir = File(context.filesDir, "receipts").apply { mkdirs() }
+            val file = File(dir, "tx_${hash.take(12)}_${System.currentTimeMillis()}.jpg")
             context.contentResolver.openInputStream(uri)?.use { input ->
                 file.outputStream().use { output -> input.copyTo(output) }
             }
@@ -74,12 +121,12 @@ fun saveImageFromUri(context: Context, uri: android.net.Uri, hash: String): Stri
         }
     }
 
-    fun saveBitmapToFile(context: Context, bitmap: android.graphics.Bitmap, hash: String): String? {
+    fun saveBitmapToFile(context: Context, bitmap: Bitmap, hash: String): String? {
         return try {
-            val dir = java.io.File(context.filesDir, "receipts").apply { mkdirs() }
-            val file = java.io.File(dir, "cam_${hash.take(12)}_${System.currentTimeMillis()}.jpg")
+            val dir = File(context.filesDir, "receipts").apply { mkdirs() }
+            val file = File(dir, "cam_${hash.take(12)}_${System.currentTimeMillis()}.jpg")
             file.outputStream().use { output ->
-                bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, output)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 90, output)
             }
             file.absolutePath
         } catch (e: Exception) {

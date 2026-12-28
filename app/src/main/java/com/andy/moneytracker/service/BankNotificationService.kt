@@ -17,7 +17,8 @@ class BankNotificationService : NotificationListenerService() {
         if (sbn == null) return
 
         val allowedBanks = ParserUtil.getAllowedBanks(applicationContext)
-        if (allowedBanks.isNotEmpty() && !allowedBanks.contains(sbn.packageName)) return
+        // Bắt buộc phải có trong danh sách đã chọn mới đọc
+        if (allowedBanks.isEmpty() || !allowedBanks.contains(sbn.packageName)) return
 
         val extras = sbn.notification.extras
         val title = extras.getString("android.title") ?: ""
@@ -35,7 +36,8 @@ class BankNotificationService : NotificationListenerService() {
                     bankPackage = sbn.packageName,
                     rawContent = fullText,
                     source = "NOTIFICATION",
-                    imageHash = null
+                    imageHash = null,
+                    timestamp = parsed.timestamp ?: System.currentTimeMillis()
                 )
             )
         }
