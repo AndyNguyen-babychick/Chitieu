@@ -426,8 +426,166 @@ fun MainScreen(
 fun GroupedTransactionTab(
     transactions: List<Transaction>,
     color: Color,
+    onUpdate: (Transaction) -> Unit,
     onDelete: (Transaction) -> Unit
 ) {
+    val grouped = transactions.groupBy { it.accountLast4 }
+    var previewImagePath by remember { mutableStateOf<String?>(null) }
+    var editingTx by remember { mutableStateOf<Transaction?>(null) }
+
+    LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        grouped.forEach { (last4, items) ->
+            val groupTotal = items.sumOf { it.amount }
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("TK đuôi: *$last4", fontWeight = FontWeight.Bold)
+                        Text(ParserUtil.formatVnd(groupTotal), color = color, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            items(items, key = { it.id }) { tx ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { if (tx.imagePath != null) previewImagePath = tx.imagePath }
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(ParserUtil.formatVnd(tx.amount), color = color, fontWeight = FontWeight.SemiBold)
+                                Text(SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date(tx.timestamp)), style = MaterialTheme.typography.bodySmall)
+                            }
+                            Text(tx.rawContent, maxLines = 2, style = MaterialTheme.typography.bodySmall)
+                            if (tx.imagePath != null) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    "📎 Đã lưu ảnh (Bấm để xem)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        IconButton(onClick = { editingTx = tx }) {
+                            Icon(
+                                Icons.Default.Edit,
+                                contentDescription = "Chỉnh sửa",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(onClick = { onDelete(tx) }) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = "Xóa giao dịch",
+                                tint = Color(0xFFB71C1C)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (previewImagePath != null) {
+        val bmp = remember(previewImagePath) { BitmapFactory.decodeFile(previewImagePath) }
+        AlertDialog(
+            onDismissRequest = { previewImagePath = null },
+            title = { Text("Ảnh giao dịch đã lưu") },
+            text = {
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Ảnh bill",
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)
+                    )
+                } else {
+                    Text("Không tìm thấy file ảnh.")
+                }
+            },
+            confirmButton = { TextButton(onClick = { previewImagePath = null }) { Text("Đóng") } }
+        )
+    }
+
+    if (editingTx != null) {
+        val tx = editingTx!!
+        var type by remember(tx) { mutableStateOf(tx.type) }
+        var amountStr by remember(tx) { mutableStateOf(tx.amount.toString()) }
+        var last4Str by remember(tx) { mutableStateOf(tx.accountLast4) }
+        var noteStr by remember(tx) { mutableStateOf(tx.rawContent) }
+
+        AlertDialog(
+            onDismissRequest = { editingTx = null },
+            title = { Text("Chỉnh sửa giao dịch") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = type == "IN",
+                            onClick = { type = "IN" },
+                            label = { Text("Nhận tiền (+)", maxLines = 1) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = type == "OUT",
+                            onClick = { type = "OUT" },
+                            label = { Text("Chuyển tiền (-)", maxLines = 1) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = amountStr,
+                        onValueChange = { amountStr = it.filter { c -> c.isDigit() } },
+                        label = { Text("Số tiền (VNĐ)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = last4Str,
+                        onValueChange = { last4Str = it },
+                        label = { Text("4 số đuôi TK") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = noteStr,
+                        onValueChange = { noteStr = it },
+                        label = { Text("Nội dung / Ghi chú") },
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val amt = amountStr.toLongOrNull() ?: tx.amount
+                    if (amt > 0) {
+                        onUpdate(
+                            tx.copy(
+                                type = type,
+                                amount = amt,
+                                accountLast4 = last4Str.ifBlank { "Khác" },
+                                rawContent = noteStr
+                            )
+                        )
+                    }
+                    editingTx = null
+                }) { Text("Lưu thay đổi") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingTx = null }) { Text("Hủy") }
+            }
+        )
+    }
+}
+{
     val grouped = transactions.groupBy { it.accountLast4 }
     var previewImagePath by remember { mutableStateOf<String?>(null) }
 
