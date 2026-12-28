@@ -3,6 +3,12 @@ package com.andy.moneytracker.util
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
@@ -17,10 +23,57 @@ data class ParsedTx(
     val timestamp: Long? = null
 )
 
+data class ClosingPeriod(
+    val id: String,
+    val name: String,
+    val totalIn: Long,
+    val totalOut: Long,
+    val initialBalance: Long,
+    val remainingBalance: Long,
+    val closedAt: Long,
+    val txIds: List<Int>
+)
+
+class ThousandSeparatorTransformation : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val original = text.text.filter { it.isDigit() }
+        if (original.isEmpty()) return TransformedText(AnnotatedString(""), OffsetMapping.Identity)
+
+        val formatted = buildString {
+            val len = original.length
+            for (i in 0 until len) {
+                append(original[i])
+                val rem = len - 1 - i
+                if (rem > 0 && rem % 3 == 0) append(',')
+            }
+        }
+
+        val offsetMapping = object : OffsetMapping {
+            override fun originalToTransformed(offset: Int): Int {
+                val safeOffset = offset.coerceIn(0, original.length)
+                var digitsSeen = 0
+                for (i in formatted.indices) {
+                    if (digitsSeen == safeOffset) return i
+                    if (formatted[i].isDigit()) digitsSeen++
+                }
+                return formatted.length
+            }
+
+            override fun transformedToOriginal(offset: Int): Int {
+                val safeOffset = offset.coerceIn(0, formatted.length)
+                return formatted.take(safeOffset).count { it.isDigit() }
+            }
+        }
+
+        return TransformedText(AnnotatedString(formatted), offsetMapping)
+    }
+}
+
 object ParserUtil {
     private const val PREF_NAME = "bank_prefs"
     private const val KEY_ALLOWED_BANKS = "allowed_banks"
     private const val KEY_INITIAL_BALANCE = "initial_balance"
+    private const val KEY_CLOSING_PERIODS = "closing_periods"
 
     fun getAllowedBanks(context: Context): Set<String> {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -44,8 +97,60 @@ object ParserUtil {
         prefs.edit().putLong(KEY_INITIAL_BALANCE, amount).apply()
     }
 
+    fun getClosingPeriods(context: Context): List<ClosingPeriod> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_CLOSING_PERIODS, "[]") ?: "[]"
+        val result = mutableListOf<ClosingPeriod>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val idsArr = o.optJSONArray("txIds") ?: JSONArray()
+                val ids = mutableListOf<Int>()
+                for (j in 0 until idsArr.length()) ids.add(idsArr.getInt(j))
+                result.add(
+                    ClosingPeriod(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        totalIn = o.optLong("totalIn"),
+                        totalOut = o.optLong("totalOut"),
+                        initialBalance = o.optLong("initialBalance"),
+                        remainingBalance = o.optLong("remainingBalance"),
+                        closedAt = o.optLong("closedAt"),
+                        txIds = ids
+                    )
+                )
+            }
+        } catch (_: Exception) {}
+        return result
+    }
+
+    fun saveClosingPeriods(context: Context, list: List<ClosingPeriod>) {
+        val arr = JSONArray()
+        list.forEach { p ->
+            val o = JSONObject().apply {
+                put("id", p.id)
+                put("name", p.name)
+                put("totalIn", p.totalIn)
+                put("totalOut", p.totalOut)
+                put("initialBalance", p.initialBalance)
+                put("remainingBalance", p.remainingBalance)
+                put("closedAt", p.closedAt)
+                val idsArr = JSONArray()
+                p.txIds.forEach { idsArr.put(it) }
+                put("txIds", idsArr)
+            }
+            arr.put(o)
+        }
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_CLOSING_PERIODS, arr.toString()).apply()
+    }
+
+    fun getClosedTxIds(context: Context): Set<Int> {
+        return getClosingPeriods(context).flatMap { it.txIds }.toSet()
+    }
+
     fun parseText(text: String): ParsedTx? {
-        // 1. Tìm số tiền (hỗ trợ cả có +/- và không có +/- như "1,421,000 VND")
         val signRegex = Regex("""([+-])\s*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)\s*(?:VND|đ|Đ)?""", RegexOption.IGNORE_CASE)
         val labelAmountRegex = Regex("""(?:Số tiền(?: chuyển| nhận| giao dịch)?|Tổng tiền|Amount)[:\s]*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)\s*(?:VND|VNĐ|đ|Đ)?""", RegexOption.IGNORE_CASE)
         val plainVndRegex = Regex("""([0-9]{1,3}(?:[.,][0-9]{3})+)\s*(?:VND|VNĐ|đ|Đ)""", RegexOption.IGNORE_CASE)
@@ -75,7 +180,6 @@ object ParserUtil {
         val amount = rawNum.replace(".", "").replace(",", "").toLongOrNull() ?: return null
         if (amount <= 0) return null
 
-        // 2. Xác định loại giao dịch (Nhận hay Chuyển)
         val type = when {
             signHint == "+" -> "IN"
             signHint == "-" -> "OUT"
@@ -84,32 +188,23 @@ object ParserUtil {
             else -> "OUT"
         }
 
-        // 3. Tìm 4 số đuôi tài khoản
         val fullAccRegex = Regex("""(?:Tài khoản(?: chuyển| nhận)?|Số tài khoản|TK|\*{2,}|x+)[\s:]*([0-9]{4,20})\b""", RegexOption.IGNORE_CASE)
         val rawAccMatch = fullAccRegex.find(text)?.groupValues?.get(1)
-
-        // Fallback khi ML Kit đọc tách 2 cột (như bill HDBank/Timo): tìm dãy 9-15 chữ số đứng riêng
         val standaloneAccRegex = Regex("""(?<!\d)([0-9]{9,15})(?!\d)""")
         val fallbackAcc = standaloneAccRegex.findAll(text)
             .map { it.groupValues[1] }
-            .firstOrNull { digits ->
-                // Tránh nhầm với số tiền vừa bóc được
-                digits != amount.toString()
-            }
+            .firstOrNull { it != amount.toString() }
 
         val accDigits = rawAccMatch ?: fallbackAcc
         val last4 = if (accDigits != null && accDigits.length >= 4) accDigits.takeLast(4) else "Khác"
 
-        // 4. Tìm ngày giờ giao dịch (vd: 18/12/2026 11:05)
         val dateRegex = Regex("""(\d{2}/\d{2}/\d{4})\s+(\d{2}:\d{2})""")
         val dateMatch = dateRegex.find(text)
         val parsedTime = if (dateMatch != null) {
             try {
                 val fmt = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
                 fmt.parse("${dateMatch.groupValues[1]} ${dateMatch.groupValues[2]}")?.time
-            } catch (e: Exception) {
-                null
-            }
+            } catch (_: Exception) { null }
         } else null
 
         return ParsedTx(type, amount, last4, parsedTime)
@@ -126,7 +221,7 @@ object ParserUtil {
     }
 
     fun formatVnd(amount: Long): String {
-        val nf = NumberFormat.getNumberInstance(Locale("vi", "VN"))
+        val nf = NumberFormat.getNumberInstance(Locale.US)
         return "${nf.format(amount)} đ"
     }
 
@@ -138,9 +233,7 @@ object ParserUtil {
                 file.outputStream().use { output -> input.copyTo(output) }
             }
             file.absolutePath
-        } catch (e: Exception) {
-            null
-        }
+        } catch (_: Exception) { null }
     }
 
     fun saveBitmapToFile(context: Context, bitmap: Bitmap, hash: String): String? {
@@ -151,8 +244,6 @@ object ParserUtil {
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 90, output)
             }
             file.absolutePath
-        } catch (e: Exception) {
-            null
-        }
+        } catch (_: Exception) { null }
     }
 }

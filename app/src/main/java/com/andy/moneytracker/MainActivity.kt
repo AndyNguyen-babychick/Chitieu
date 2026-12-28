@@ -1,7 +1,5 @@
 package com.andy.moneytracker
 
-import androidx.core.content.FileProvider
-import java.io.File
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -20,6 +18,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -30,12 +29,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.andy.moneytracker.data.AppDatabase
 import com.andy.moneytracker.data.Transaction
+import com.andy.moneytracker.util.ClosingPeriod
 import com.andy.moneytracker.util.ExcelExporter
 import com.andy.moneytracker.util.ParserUtil
+import com.andy.moneytracker.util.ThousandSeparatorTransformation
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -43,8 +46,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -78,7 +80,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onDismissPending = { pendingCameraTx.value = null },
                     onProcessImageUri = { uri -> processImageUri(uri, "IMAGE_SHARE") },
-                    onProcessCameraUri = { uri -> processCameraUri(uri) } // <<< ĐÃ SỬA: Xóa hàm lồng bên trong đây >>>
+                    onProcessCameraUri = { uri -> processCameraUri(uri) }
                 )
             }
         }
@@ -117,13 +119,16 @@ class MainActivity : ComponentActivity() {
 
                 if (parsed != null) {
                     val savedPath = ParserUtil.saveImageFromUri(this@MainActivity, uri, hash)
+                    val timeLabel = if (parsed.timestamp != null) {
+                        " [GD: ${SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(parsed.timestamp))}]"
+                    } else ""
                     db.transactionDao().insert(
                         Transaction(
                             type = parsed.type,
                             amount = parsed.amount,
                             accountLast4 = parsed.accountLast4,
                             bankPackage = "OCR_IMAGE",
-                            rawContent = result.text,
+                            rawContent = "${result.text}$timeLabel",
                             source = source,
                             imageHash = hash,
                             imagePath = savedPath,
@@ -146,7 +151,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // <<< ĐÃ DI CHUYỂN RA ĐÂY: Đặt ngang hàng với processImageUri >>>
     private fun processCameraUri(uri: Uri) {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -161,13 +165,11 @@ class MainActivity : ComponentActivity() {
                     return@launch
                 }
 
-                // Đọc ảnh full độ phân giải từ file URI cho ML Kit OCR
                 val image = InputImage.fromFilePath(this@MainActivity, uri)
                 val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
                 val result = recognizer.process(image).await()
                 val parsed = ParserUtil.parseText(result.text)
 
-                // Tạo bitmap để hiển thị trong hộp thoại kiểm tra trước khi lưu
                 val bitmap = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
                 if (bitmap != null) {
                     withContext(Dispatchers.Main) {
@@ -190,58 +192,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun processBitmapForPreview(bitmap: Bitmap) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                val stream = ByteArrayOutputStream()
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-                val hash = ParserUtil.computeSha256(ByteArrayInputStream(stream.toByteArray()))
-
-                if (db.transactionDao().isImageHashExists(hash)) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(this@MainActivity, "⚠️ Ảnh chụp bị trùng!", Toast.LENGTH_LONG).show()
-                    }
-                    return@launch
-                }
-
-                val image = InputImage.fromBitmap(bitmap, 0)
-                val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-                val result = recognizer.process(image).await()
-                val parsed = ParserUtil.parseText(result.text)
-
-                withContext(Dispatchers.Main) {
-                    pendingCameraTx.value = PendingCameraTx(
-                        bitmap = bitmap,
-                        hash = hash,
-                        rawText = result.text,
-                        type = parsed?.type ?: "OUT",
-                        amount = parsed?.amount ?: 0L,
-                        accountLast4 = parsed?.accountLast4 ?: "Khác",
-                        timestamp = parsed?.timestamp
-                    )
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Lỗi xử lý camera: ${e.message}", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-    }
-
     private fun saveConfirmedCameraTx(pending: PendingCameraTx) {
         lifecycleScope.launch(Dispatchers.IO) {
             val savedPath = ParserUtil.saveBitmapToFile(this@MainActivity, pending.bitmap, pending.hash)
+            val txTime = pending.timestamp ?: System.currentTimeMillis()
+            val timeNote = if (pending.timestamp != null) {
+                " [GD trên bill: ${SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(pending.timestamp))}]"
+            } else ""
             db.transactionDao().insert(
                 Transaction(
                     type = pending.type,
                     amount = pending.amount,
                     accountLast4 = pending.accountLast4,
                     bankPackage = "CAMERA_OCR",
-                    rawContent = pending.rawText,
+                    rawContent = "${pending.rawText}$timeNote",
                     source = "CAMERA",
                     imageHash = pending.hash,
                     imagePath = savedPath,
-                    timestamp = pending.timestamp ?: System.currentTimeMillis()
+                    timestamp = txTime
                 )
             )
             withContext(Dispatchers.Main) {
@@ -259,27 +227,27 @@ fun MainScreen(
     onConfirmPending: (PendingCameraTx) -> Unit,
     onDismissPending: () -> Unit,
     onProcessImageUri: (Uri) -> Unit,
-    onProcessCameraUri: (Uri) -> Unit // <<< ĐÃ SỬA: Đổi từ onProcessBitmap sang onProcessCameraUri >>>
+    onProcessCameraUri: (Uri) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var selectedTab by remember { mutableIntStateOf(0) }
     var showBankDialog by remember { mutableStateOf(false) }
+    var closingPeriods by remember { mutableStateOf(ParserUtil.getClosingPeriods(context)) }
+    val closedTxIds = remember(closingPeriods) { closingPeriods.flatMap { it.txIds }.toSet() }
 
-    val inList by db.transactionDao().getByType("IN").collectAsState(initial = emptyList())
-    val outList by db.transactionDao().getByType("OUT").collectAsState(initial = emptyList())
     val allList by db.transactionDao().getAll().collectAsState(initial = emptyList())
+    val activeList = remember(allList, closedTxIds) { allList.filter { !closedTxIds.contains(it.id) } }
+    val inList = remember(activeList) { activeList.filter { it.type == "IN" } }
+    val outList = remember(activeList) { activeList.filter { it.type == "OUT" } }
 
     val pickImageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let { onProcessImageUri(it) }
     }
 
-    // <<< ĐÃ SỬA: Dùng TakePicture() lấy ảnh full độ phân giải >>>
     var tempCameraUri by remember { mutableStateOf<Uri?>(null) }
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
-        if (success) {
-            tempCameraUri?.let { onProcessCameraUri(it) }
-        }
+        if (success) tempCameraUri?.let { onProcessCameraUri(it) }
     }
 
     Scaffold(
@@ -293,7 +261,6 @@ fun MainScreen(
                     IconButton(onClick = { pickImageLauncher.launch("image/*") }) {
                         Icon(Icons.Default.Image, contentDescription = "Chọn ảnh bill")
                     }
-                    // <<< ĐÃ SỬA: Tạo file tạm qua FileProvider rồi mở Camera >>>
                     IconButton(onClick = {
                         val dir = File(context.cacheDir, "camera_temp").apply { mkdirs() }
                         val photoFile = File(dir, "cam_${System.currentTimeMillis()}.jpg")
@@ -351,7 +318,12 @@ fun MainScreen(
                     onUpdate = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().update(tx) } },
                     onDelete = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().delete(tx) } }
                 )
-                2 -> SummaryTab(allList)
+                2 -> SummaryTab(
+                    activeList = activeList,
+                    allList = allList,
+                    periods = closingPeriods,
+                    onPeriodsChanged = { closingPeriods = it }
+                )
             }
         }
     }
@@ -364,6 +336,9 @@ fun MainScreen(
         var amountStr by remember(pendingTx) { mutableStateOf(if (pendingTx.amount > 0) pendingTx.amount.toString() else "") }
         var last4Str by remember(pendingTx) { mutableStateOf(pendingTx.accountLast4) }
         var type by remember(pendingTx) { mutableStateOf(pendingTx.type) }
+        val dateLabel = if (pendingTx.timestamp != null) {
+            SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(pendingTx.timestamp))
+        } else "Không đọc được (dùng giờ hiện tại)"
 
         AlertDialog(
             onDismissRequest = onDismissPending,
@@ -373,12 +348,10 @@ fun MainScreen(
                     Image(
                         bitmap = pendingTx.bitmap.asImageBitmap(),
                         contentDescription = "Ảnh vừa chụp",
-                        modifier = Modifier.fillMaxWidth().height(180.dp)
+                        modifier = Modifier.fillMaxWidth().height(160.dp)
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    Text("Thời gian trên bill: $dateLabel", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = type == "IN",
                             onClick = { type = "IN" },
@@ -396,13 +369,17 @@ fun MainScreen(
                         value = amountStr,
                         onValueChange = { amountStr = it.filter { c -> c.isDigit() } },
                         label = { Text("Số tiền (VNĐ)") },
-                        singleLine = true
+                        visualTransformation = ThousandSeparatorTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = last4Str,
                         onValueChange = { last4Str = it },
                         label = { Text("4 số đuôi TK") },
-                        singleLine = true
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
             },
@@ -432,6 +409,14 @@ fun GroupedTransactionTab(
     val grouped = transactions.groupBy { it.accountLast4 }
     var previewImagePath by remember { mutableStateOf<String?>(null) }
     var editingTx by remember { mutableStateOf<Transaction?>(null) }
+    var deletingTx by remember { mutableStateOf<Transaction?>(null) }
+
+    if (transactions.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("Chưa có giao dịch nào trong kỳ này.", color = Color.Gray)
+        }
+        return
+    }
 
     LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         grouped.forEach { (last4, items) ->
@@ -459,7 +444,7 @@ fun GroupedTransactionTab(
                         Column(modifier = Modifier.weight(1f)) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(ParserUtil.formatVnd(tx.amount), color = color, fontWeight = FontWeight.SemiBold)
-                                Text(SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date(tx.timestamp)), style = MaterialTheme.typography.bodySmall)
+                                Text(SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(tx.timestamp)), style = MaterialTheme.typography.bodySmall)
                             }
                             Text(tx.rawContent, maxLines = 2, style = MaterialTheme.typography.bodySmall)
                             if (tx.imagePath != null) {
@@ -472,18 +457,10 @@ fun GroupedTransactionTab(
                             }
                         }
                         IconButton(onClick = { editingTx = tx }) {
-                            Icon(
-                                Icons.Default.Edit,
-                                contentDescription = "Chỉnh sửa",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
+                            Icon(Icons.Default.Edit, contentDescription = "Chỉnh sửa", tint = MaterialTheme.colorScheme.primary)
                         }
-                        IconButton(onClick = { onDelete(tx) }) {
-                            Icon(
-                                Icons.Default.Delete,
-                                contentDescription = "Xóa giao dịch",
-                                tint = Color(0xFFB71C1C)
-                            )
+                        IconButton(onClick = { deletingTx = tx }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Xóa giao dịch", tint = Color(0xFFB71C1C))
                         }
                     }
                 }
@@ -498,16 +475,33 @@ fun GroupedTransactionTab(
             title = { Text("Ảnh giao dịch đã lưu") },
             text = {
                 if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "Ảnh bill",
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)
-                    )
+                    Image(bitmap = bmp.asImageBitmap(), contentDescription = "Ảnh bill", modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp))
                 } else {
                     Text("Không tìm thấy file ảnh.")
                 }
             },
             confirmButton = { TextButton(onClick = { previewImagePath = null }) { Text("Đóng") } }
+        )
+    }
+
+    if (deletingTx != null) {
+        val tx = deletingTx!!
+        AlertDialog(
+            onDismissRequest = { deletingTx = null },
+            title = { Text("Xác nhận xóa") },
+            text = { Text("Bạn có chắc muốn xóa giao dịch ${ParserUtil.formatVnd(tx.amount)}?") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB71C1C)),
+                    onClick = {
+                        onDelete(tx)
+                        deletingTx = null
+                    }
+                ) { Text("Xóa") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingTx = null }) { Text("Hủy") }
+            }
         )
     }
 
@@ -523,10 +517,7 @@ fun GroupedTransactionTab(
             title = { Text("Chỉnh sửa giao dịch") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = type == "IN",
                             onClick = { type = "IN" },
@@ -544,6 +535,8 @@ fun GroupedTransactionTab(
                         value = amountStr,
                         onValueChange = { amountStr = it.filter { c -> c.isDigit() } },
                         label = { Text("Số tiền (VNĐ)") },
+                        visualTransformation = ThousandSeparatorTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -567,14 +560,7 @@ fun GroupedTransactionTab(
                 Button(onClick = {
                     val amt = amountStr.toLongOrNull() ?: tx.amount
                     if (amt > 0) {
-                        onUpdate(
-                            tx.copy(
-                                type = type,
-                                amount = amt,
-                                accountLast4 = last4Str.ifBlank { "Khác" },
-                                rawContent = noteStr
-                            )
-                        )
+                        onUpdate(tx.copy(type = type, amount = amt, accountLast4 = last4Str.ifBlank { "Khác" }, rawContent = noteStr))
                     }
                     editingTx = null
                 }) { Text("Lưu thay đổi") }
@@ -586,127 +572,153 @@ fun GroupedTransactionTab(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SummaryTab(all: List<Transaction>) {
+fun SummaryTab(
+    activeList: List<Transaction>,
+    allList: List<Transaction>,
+    periods: List<ClosingPeriod>,
+    onPeriodsChanged: (List<ClosingPeriod>) -> Unit
+) {
     val context = LocalContext.current
     var initialBalance by remember { mutableLongStateOf(ParserUtil.getInitialBalance(context)) }
     var showBalanceDialog by remember { mutableStateOf(false) }
+    var showCloseDialog by remember { mutableStateOf(false) }
+    var viewingPeriod by remember { mutableStateOf<ClosingPeriod?>(null) }
 
     val dayFmt = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault())
     val monthFmt = SimpleDateFormat("MM/yyyy", Locale.getDefault())
-    val yearFmt = SimpleDateFormat("yyyy", Locale.getDefault())
+    val todayStr = dayFmt.format(Date())
+    val thisMonthStr = monthFmt.format(Date())
 
-    val currentYear = yearFmt.format(Date())
-    val byDay = all.groupBy { dayFmt.format(Date(it.timestamp)) }
-    val byMonth = all.groupBy { monthFmt.format(Date(it.timestamp)) }
+    val inDay = activeList.filter { it.type == "IN" && dayFmt.format(Date(it.timestamp)) == todayStr }.sumOf { it.amount }
+    val inMonth = activeList.filter { it.type == "IN" && monthFmt.format(Date(it.timestamp)) == thisMonthStr }.sumOf { it.amount }
+    val totalIn = activeList.filter { it.type == "IN" }.sumOf { it.amount }
 
-    // Tính tổng toàn bộ giao dịch để ra số tiền hiện có
-    val totalInAll = all.filter { it.type == "IN" }.sumOf { it.amount }
-    val totalOutAll = all.filter { it.type == "OUT" }.sumOf { it.amount }
-    val currentBalance = (totalInAll + initialBalance) - totalOutAll
+    val outDay = activeList.filter { it.type == "OUT" && dayFmt.format(Date(it.timestamp)) == todayStr }.sumOf { it.amount }
+    val outMonth = activeList.filter { it.type == "OUT" && monthFmt.format(Date(it.timestamp)) == thisMonthStr }.sumOf { it.amount }
+    val totalOut = activeList.filter { it.type == "OUT" }.sumOf { it.amount }
 
-    val yearIn = all.filter { yearFmt.format(Date(it.timestamp)) == currentYear && it.type == "IN" }.sumOf { it.amount }
-    val yearOut = all.filter { yearFmt.format(Date(it.timestamp)) == currentYear && it.type == "OUT" }.sumOf { it.amount }
+    val currentBalance = (totalIn + initialBalance) - totalOut
 
     LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // 1. Khối Số tiền còn lại + Điều chỉnh số dư + Chốt sổ
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
             ) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("SỐ TIỀN HIỆN CÓ", fontWeight = FontWeight.Bold)
-                        FilledTonalButton(onClick = { showBalanceDialog = true }) {
-                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Thêm tiền có sẵn")
-                        }
-                    }
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("SỐ TIỀN CÒN LẠI", fontWeight = FontWeight.Bold)
                     Text(
                         ParserUtil.formatVnd(currentBalance),
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold,
                         color = if (currentBalance >= 0) Color(0xFF1B5E20) else Color(0xFFC62828)
                     )
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                    Text("Tiền có sẵn: ${ParserUtil.formatVnd(initialBalance)}", style = MaterialTheme.typography.bodySmall)
-                    Text("Tổng tiền nhận: +${ParserUtil.formatVnd(totalInAll)}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF2E7D32))
-                    Text("Tổng tiền chuyển: -${ParserUtil.formatVnd(totalOutAll)}", style = MaterialTheme.typography.bodySmall, color = Color(0xFFC62828))
-                }
-            }
-        }
-        item {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp)) {
-                    Text("TỔNG KẾT NĂM $currentYear", fontWeight = FontWeight.Bold)
-                    Text("Tổng nhận: +${ParserUtil.formatVnd(yearIn)}", color = Color(0xFF2E7D32))
-                    Text("Tổng chuyển: -${ParserUtil.formatVnd(yearOut)}", color = Color(0xFFC62828))
-                }
-            }
-        }
-        item { Text("Tổng kết theo tháng (12 tháng)", fontWeight = FontWeight.Bold) }
-        items(byMonth.entries.toList()) { (month, list) ->
-            val mIn = list.filter { it.type == "IN" }.sumOf { it.amount }
-            val mOut = list.filter { it.type == "OUT" }.sumOf { it.amount }
-            Card(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Tháng $month", fontWeight = FontWeight.Medium)
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text("+${ParserUtil.formatVnd(mIn)}", color = Color(0xFF2E7D32))
-                        Text("-${ParserUtil.formatVnd(mOut)}", color = Color(0xFFC62828))
+                    Text(
+                        "Tiền điều chỉnh tay: ${ParserUtil.formatVnd(initialBalance)}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(onClick = { showBalanceDialog = true }, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Điều chỉnh số dư", maxLines = 1)
+                        }
+                        Button(
+                            onClick = { showCloseDialog = true },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE65100)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Chốt sổ", maxLines = 1)
+                        }
                     }
                 }
             }
         }
-        item { Text("Chi tiết theo ngày", fontWeight = FontWeight.Bold) }
-        items(byDay.entries.toList()) { (day, list) ->
-            val dIn = list.filter { it.type == "IN" }.sumOf { it.amount }
-            val dOut = list.filter { it.type == "OUT" }.sumOf { it.amount }
-            Card(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(day)
-                    Text("+${ParserUtil.formatVnd(dIn)} | -${ParserUtil.formatVnd(dOut)}", style = MaterialTheme.typography.bodySmall)
+
+        // 2. Khối Tiền nhận (Ngày / Tháng / Tổng)
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("TIỀN NHẬN (+)", fontWeight = FontWeight.Bold, color = Color(0xFF2E7D32))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Trong ngày ($todayStr):")
+                        Text("+${ParserUtil.formatVnd(inDay)}", color = Color(0xFF2E7D32))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Trong tháng ($thisMonthStr):")
+                        Text("+${ParserUtil.formatVnd(inMonth)}", color = Color(0xFF2E7D32))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Tổng đã nhận:", fontWeight = FontWeight.SemiBold)
+                        Text("+${ParserUtil.formatVnd(totalIn)}", fontWeight = FontWeight.SemiBold, color = Color(0xFF2E7D32))
+                    }
+                }
+            }
+        }
+
+        // 3. Khối Tiền chuyển ra (Ngày / Tháng / Tổng)
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("TIỀN CHUYỂN RA (-)", fontWeight = FontWeight.Bold, color = Color(0xFFC62828))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Trong ngày ($todayStr):")
+                        Text("-${ParserUtil.formatVnd(outDay)}", color = Color(0xFFC62828))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Trong tháng ($thisMonthStr):")
+                        Text("-${ParserUtil.formatVnd(outMonth)}", color = Color(0xFFC62828))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Tổng đã chuyển ra:", fontWeight = FontWeight.SemiBold)
+                        Text("-${ParserUtil.formatVnd(totalOut)}", fontWeight = FontWeight.SemiBold, color = Color(0xFFC62828))
+                    }
+                }
+            }
+        }
+
+        // 4. Lịch sử các kỳ đã chốt sổ
+        if (periods.isNotEmpty()) {
+            item { Text("Lịch sử đã chốt sổ (Bấm để xem)", fontWeight = FontWeight.Bold) }
+            items(periods.reversed(), key = { it.id }) { p ->
+                Card(modifier = Modifier.fillMaxWidth(), onClick = { viewingPeriod = p }) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(p.name, fontWeight = FontWeight.Bold)
+                        Text("Nhận: +${ParserUtil.formatVnd(p.totalIn)} | Chuyển: -${ParserUtil.formatVnd(p.totalOut)}", style = MaterialTheme.typography.bodySmall)
+                        Text("Còn lại khi chốt: ${ParserUtil.formatVnd(p.remainingBalance)}", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                    }
                 }
             }
         }
     }
 
+    // Hộp thoại Điều chỉnh số dư (Cộng / Trừ / Đặt lại)
     if (showBalanceDialog) {
         var inputAmount by remember { mutableStateOf("") }
-        var isAddMode by remember { mutableStateOf(true) }
+        var mode by remember { mutableIntStateOf(0) } // 0: Cộng, 1: Trừ, 2: Đặt lại
 
         AlertDialog(
             onDismissRequest = { showBalanceDialog = false },
-            title = { Text("Tiền có sẵn") },
+            title = { Text("Điều chỉnh số dư") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Hiện đang cài: ${ParserUtil.formatVnd(initialBalance)}", style = MaterialTheme.typography.bodySmall)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = isAddMode,
-                            onClick = { isAddMode = true },
-                            label = { Text("Cộng thêm (+)", maxLines = 1) },
-                            modifier = Modifier.weight(1f)
-                        )
-                        FilterChip(
-                            selected = !isAddMode,
-                            onClick = { isAddMode = false },
-                            label = { Text("Đặt lại mới", maxLines = 1) },
-                            modifier = Modifier.weight(1f)
-                        )
+                    Text("Tiền điều chỉnh hiện tại: ${ParserUtil.formatVnd(initialBalance)}", style = MaterialTheme.typography.bodySmall)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(selected = mode == 0, onClick = { mode = 0 }, label = { Text("Thêm +", maxLines = 1) }, modifier = Modifier.weight(1f))
+                        FilterChip(selected = mode == 1, onClick = { mode = 1 }, label = { Text("Bớt -", maxLines = 1) }, modifier = Modifier.weight(1f))
+                        FilterChip(selected = mode == 2, onClick = { mode = 2 }, label = { Text("Đặt lại", maxLines = 1) }, modifier = Modifier.weight(1f))
                     }
                     OutlinedTextField(
                         value = inputAmount,
                         onValueChange = { inputAmount = it.filter { c -> c.isDigit() } },
                         label = { Text("Số tiền (VNĐ)") },
+                        visualTransformation = ThousandSeparatorTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -715,15 +727,88 @@ fun SummaryTab(all: List<Transaction>) {
             confirmButton = {
                 Button(onClick = {
                     val value = inputAmount.toLongOrNull() ?: 0L
-                    val newBalance = if (isAddMode) initialBalance + value else value
+                    val newBalance = when (mode) {
+                        0 -> initialBalance + value
+                        1 -> initialBalance - value
+                        else -> value
+                    }
                     ParserUtil.setInitialBalance(context, newBalance)
                     initialBalance = newBalance
                     showBalanceDialog = false
                 }) { Text("Lưu") }
             },
-            dismissButton = {
-                TextButton(onClick = { showBalanceDialog = false }) { Text("Hủy") }
-            }
+            dismissButton = { TextButton(onClick = { showBalanceDialog = false }) { Text("Hủy") } }
+        )
+    }
+
+    // Hộp thoại Chốt sổ
+    if (showCloseDialog) {
+        var periodName by remember { mutableStateOf("Tháng $thisMonthStr") }
+        var carryOver by remember { mutableStateOf(true) }
+
+        AlertDialog(
+            onDismissRequest = { showCloseDialog = false },
+            title = { Text("Chốt sổ kỳ hiện tại") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Tab Nhận/Chuyển sẽ được làm trống để ghi kỳ mới. Dữ liệu cũ vẫn được lưu lại để xem và xuất Excel đa sheet.", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = periodName,
+                        onValueChange = { periodName = it },
+                        label = { Text("Tên kỳ chốt sổ") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = carryOver, onCheckedChange = { carryOver = it })
+                        Text("Chuyển số còn lại (${ParserUtil.formatVnd(currentBalance)}) sang đầu kỳ mới", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val newPeriod = ClosingPeriod(
+                        id = System.currentTimeMillis().toString(),
+                        name = periodName.ifBlank { "Kỳ $thisMonthStr" },
+                        totalIn = totalIn,
+                        totalOut = totalOut,
+                        initialBalance = initialBalance,
+                        remainingBalance = currentBalance,
+                        closedAt = System.currentTimeMillis(),
+                        txIds = activeList.map { it.id }
+                    )
+                    val updated = periods + newPeriod
+                    ParserUtil.saveClosingPeriods(context, updated)
+                    onPeriodsChanged(updated)
+
+                    val nextInit = if (carryOver) currentBalance else 0L
+                    ParserUtil.setInitialBalance(context, nextInit)
+                    initialBalance = nextInit
+                    showCloseDialog = false
+                    Toast.makeText(context, "✅ Đã chốt sổ: ${newPeriod.name}", Toast.LENGTH_SHORT).show()
+                }) { Text("Xác nhận chốt sổ") }
+            },
+            dismissButton = { TextButton(onClick = { showCloseDialog = false }) { Text("Hủy") } }
+        )
+    }
+
+    // Hộp thoại xem chi tiết kỳ đã chốt
+    if (viewingPeriod != null) {
+        val p = viewingPeriod!!
+        val pTx = allList.filter { p.txIds.contains(it.id) }
+        AlertDialog(
+            onDismissRequest = { viewingPeriod = null },
+            title = { Text("Chi tiết: ${p.name}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Tổng nhận: +${ParserUtil.formatVnd(p.totalIn)}", color = Color(0xFF2E7D32))
+                    Text("Tổng chuyển: -${ParserUtil.formatVnd(p.totalOut)}", color = Color(0xFFC62828))
+                    Text("Số dư điều chỉnh đầu kỳ: ${ParserUtil.formatVnd(p.initialBalance)}")
+                    Text("Còn lại khi chốt: ${ParserUtil.formatVnd(p.remainingBalance)}", fontWeight = FontWeight.Bold)
+                    Text("Số giao dịch: ${pTx.size}", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = { viewingPeriod = null }) { Text("Đóng") } }
         )
     }
 }
@@ -770,24 +855,15 @@ fun BankSelectorDialog(onDismiss: () -> Unit) {
                                 drawable.setBounds(0, 0, canvas.width, canvas.height)
                                 drawable.draw(canvas)
                                 bmp.asImageBitmap()
-                            } catch (e: Exception) {
-                                null
-                            }
+                            } catch (_: Exception) { null }
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(checked = checked, onCheckedChange = {
                                 ParserUtil.toggleBank(context, pkg, it)
                                 allowed = ParserUtil.getAllowedBanks(context)
                             })
                             if (iconBmp != null) {
-                                Image(
-                                    bitmap = iconBmp,
-                                    contentDescription = label,
-                                    modifier = Modifier.size(32.dp)
-                                )
+                                Image(bitmap = iconBmp, contentDescription = label, modifier = Modifier.size(32.dp))
                                 Spacer(Modifier.width(8.dp))
                             }
                             Text(label, maxLines = 1)
