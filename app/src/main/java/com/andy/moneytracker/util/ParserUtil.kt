@@ -31,7 +31,7 @@ data class ClosingPeriod(
     val initialBalance: Long,
     val remainingBalance: Long,
     val closedAt: Long,
-    val txIds: List<Int>
+    val txIds: List<Long>
 )
 
 class ThousandSeparatorTransformation : VisualTransformation {
@@ -106,8 +106,8 @@ object ParserUtil {
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
                 val idsArr = o.optJSONArray("txIds") ?: JSONArray()
-                val ids = mutableListOf<Int>()
-                for (j in 0 until idsArr.length()) ids.add(idsArr.getInt(j))
+                val ids = mutableListOf<Long>()
+                for (j in 0 until idsArr.length()) ids.add(idsArr.getLong(j))
                 result.add(
                     ClosingPeriod(
                         id = o.optString("id"),
@@ -146,7 +146,7 @@ object ParserUtil {
         prefs.edit().putString(KEY_CLOSING_PERIODS, arr.toString()).apply()
     }
 
-    fun getClosedTxIds(context: Context): Set<Int> {
+    fun getClosedTxIds(context: Context): Set<Long> {
         return getClosingPeriods(context).flatMap { it.txIds }.toSet()
     }
 
