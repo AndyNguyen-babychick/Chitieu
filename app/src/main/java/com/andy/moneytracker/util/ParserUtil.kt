@@ -88,6 +88,7 @@ object ParserUtil {
 
         val accDigits = rawAccMatch ?: fallbackAcc
         val last4 = if (accDigits != null && accDigits.length >= 4) accDigits.takeLast(4) else "Khác"
+        
         // 4. Tìm ngày giờ giao dịch (vd: 18/12/2026 11:05)
         val dateRegex = Regex("""(\d{2}/\d{2}/\d{4})\s+(\d{2}:\d{2})""")
         val dateMatch = dateRegex.find(text)

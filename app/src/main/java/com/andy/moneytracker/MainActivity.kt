@@ -339,12 +339,18 @@ fun MainScreen(
     ) { padding ->
         Box(modifier = Modifier.padding(padding).fillMaxSize()) {
             when (selectedTab) {
-                0 -> GroupedTransactionTab(inList, Color(0xFF2E7D32)) { tx ->
-                    scope.launch(Dispatchers.IO) { db.transactionDao().delete(tx) }
-                }
-                1 -> GroupedTransactionTab(outList, Color(0xFFC62828)) { tx ->
-                    scope.launch(Dispatchers.IO) { db.transactionDao().delete(tx) }
-                }
+                0 -> GroupedTransactionTab(
+                    transactions = inList,
+                    color = Color(0xFF2E7D32),
+                    onUpdate = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().update(tx) } },
+                    onDelete = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().delete(tx) } }
+                )
+                1 -> GroupedTransactionTab(
+                    transactions = outList,
+                    color = Color(0xFFC62828),
+                    onUpdate = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().update(tx) } },
+                    onDelete = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().delete(tx) } }
+                )
                 2 -> SummaryTab(allList)
             }
         }
@@ -369,16 +375,21 @@ fun MainScreen(
                         contentDescription = "Ảnh vừa chụp",
                         modifier = Modifier.fillMaxWidth().height(180.dp)
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         FilterChip(
                             selected = type == "IN",
                             onClick = { type = "IN" },
-                            label = { Text("Nhận tiền (+)") }
+                            label = { Text("Nhận tiền (+)", maxLines = 1) },
+                            modifier = Modifier.weight(1f)
                         )
                         FilterChip(
                             selected = type == "OUT",
                             onClick = { type = "OUT" },
-                            label = { Text("Chuyển tiền (-)") }
+                            label = { Text("Chuyển tiền (-)", maxLines = 1) },
+                            modifier = Modifier.weight(1f)
                         )
                     }
                     OutlinedTextField(

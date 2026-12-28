@@ -7,6 +7,9 @@ import kotlinx.coroutines.flow.Flow
 interface TransactionDao {
     @Insert
     suspend fun insert(transaction: Transaction)
+    
+    @Update
+    suspend fun update(transaction: Transaction)
 
     @Query("SELECT * FROM transactions WHERE type = :type ORDER BY timestamp DESC")
     fun getByType(type: String): Flow<List<Transaction>>
