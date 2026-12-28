@@ -74,6 +74,7 @@ object ParserUtil {
     private const val KEY_ALLOWED_BANKS = "allowed_banks"
     private const val KEY_INITIAL_BALANCE = "initial_balance"
     private const val KEY_CLOSING_PERIODS = "closing_periods"
+    private const val KEY_PIN_HASH = "pin_hash"
 
     fun getAllowedBanks(context: Context): Set<String> {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -95,6 +96,32 @@ object ParserUtil {
     fun setInitialBalance(context: Context, amount: Long) {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         prefs.edit().putLong(KEY_INITIAL_BALANCE, amount).apply()
+    }
+
+    private fun hashPin(pin: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        return digest.digest(pin.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+
+    fun hasPin(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return !prefs.getString(KEY_PIN_HASH, null).isNullOrEmpty()
+    }
+
+    fun setPin(context: Context, pin: String) {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_PIN_HASH, hashPin(pin)).apply()
+    }
+
+    fun clearPin(context: Context) {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        prefs.edit().remove(KEY_PIN_HASH).apply()
+    }
+
+    fun verifyPin(context: Context, pin: String): Boolean {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val saved = prefs.getString(KEY_PIN_HASH, null) ?: return true
+        return saved == hashPin(pin)
     }
 
     fun getClosingPeriods(context: Context): List<ClosingPeriod> {

@@ -14,7 +14,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -30,6 +32,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
@@ -219,6 +222,24 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@Composable
+fun highContrastChipColors(selectedColor: Color): SelectableChipColors {
+    return FilterChipDefaults.filterChipColors(
+        selectedContainerColor = selectedColor,
+        selectedLabelColor = Color.White,
+        containerColor = Color.White,
+        labelColor = Color(0xFF212121)
+    )
+}
+
+@Composable
+fun highContrastChipBorder(selected: Boolean, selectedColor: Color): BorderStroke {
+    return BorderStroke(
+        width = if (selected) 0.dp else 1.dp,
+        color = if (selected) selectedColor else Color(0xFF9E9E9E)
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(
@@ -233,6 +254,7 @@ fun MainScreen(
     val scope = rememberCoroutineScope()
     var selectedTab by remember { mutableIntStateOf(0) }
     var showBankDialog by remember { mutableStateOf(false) }
+    var showPinSettingsDialog by remember { mutableStateOf(false) }
     var closingPeriods by remember { mutableStateOf(ParserUtil.getClosingPeriods(context)) }
     val closedTxIds = remember(closingPeriods) { closingPeriods.flatMap { it.txIds }.toSet() }
 
@@ -253,7 +275,13 @@ fun MainScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Quản lý Chi Tiêu") },
+                title = {
+                    // Nút ẩn hoàn toàn để mở giao diện đặt / đổi / tắt mã PIN 4 số
+                    Text(
+                        text = "Quản lý Chi Tiêu",
+                        modifier = Modifier.clickable { showPinSettingsDialog = true }
+                    )
+                },
                 actions = {
                     IconButton(onClick = { ExcelExporter.exportTransactions(context, allList) }) {
                         Icon(Icons.Default.FileDownload, contentDescription = "Xuất Excel (.xlsx)")
@@ -319,6 +347,7 @@ fun MainScreen(
                     onDelete = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().delete(tx) } }
                 )
                 2 -> SummaryTab(
+                    db = db,
                     activeList = activeList,
                     allList = allList,
                     periods = closingPeriods,
@@ -330,6 +359,10 @@ fun MainScreen(
 
     if (showBankDialog) {
         BankSelectorDialog(onDismiss = { showBankDialog = false })
+    }
+
+    if (showPinSettingsDialog) {
+        PinSettingsDialog(onDismiss = { showPinSettingsDialog = false })
     }
 
     if (pendingTx != null) {
@@ -355,13 +388,17 @@ fun MainScreen(
                         FilterChip(
                             selected = type == "IN",
                             onClick = { type = "IN" },
-                            label = { Text("Nhận tiền (+)", maxLines = 1) },
+                            label = { Text("Nhận tiền (+)", maxLines = 1, fontWeight = if (type == "IN") FontWeight.Bold else FontWeight.Normal) },
+                            colors = highContrastChipColors(Color(0xFF2E7D32)),
+                            border = highContrastChipBorder(type == "IN", Color(0xFF2E7D32)),
                             modifier = Modifier.weight(1f)
                         )
                         FilterChip(
                             selected = type == "OUT",
                             onClick = { type = "OUT" },
-                            label = { Text("Chuyển tiền (-)", maxLines = 1) },
+                            label = { Text("Chuyển tiền (-)", maxLines = 1, fontWeight = if (type == "OUT") FontWeight.Bold else FontWeight.Normal) },
+                            colors = highContrastChipColors(Color(0xFFC62828)),
+                            border = highContrastChipBorder(type == "OUT", Color(0xFFC62828)),
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -396,6 +433,135 @@ fun MainScreen(
             }
         )
     }
+}
+
+@Composable
+fun PinSettingsDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val hasExistingPin = remember { ParserUtil.hasPin(context) }
+    var oldPin by remember { mutableStateOf("") }
+    var newPin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (hasExistingPin) "Đổi / Tắt mã PIN 4 số" else "Đặt mã PIN 4 số") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (hasExistingPin) {
+                    OutlinedTextField(
+                        value = oldPin,
+                        onValueChange = { if (it.length <= 4) oldPin = it.filter { c -> c.isDigit() } },
+                        label = { Text("Mã PIN hiện tại (4 số)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                OutlinedTextField(
+                    value = newPin,
+                    onValueChange = { if (it.length <= 4) newPin = it.filter { c -> c.isDigit() } },
+                    label = { Text("Mã PIN mới (4 số)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = confirmPin,
+                    onValueChange = { if (it.length <= 4) confirmPin = it.filter { c -> c.isDigit() } },
+                    label = { Text("Nhập lại mã PIN mới") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (errorMsg != null) {
+                    Text(errorMsg!!, color = Color(0xFFC62828), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                if (hasExistingPin && !ParserUtil.verifyPin(context, oldPin)) {
+                    errorMsg = "Mã PIN hiện tại không đúng!"
+                    return@Button
+                }
+                if (newPin.length != 4) {
+                    errorMsg = "Mã PIN phải gồm đúng 4 chữ số!"
+                    return@Button
+                }
+                if (newPin != confirmPin) {
+                    errorMsg = "Hai lần nhập mã PIN mới không khớp!"
+                    return@Button
+                }
+                ParserUtil.setPin(context, newPin)
+                Toast.makeText(context, "✅ Đã lưu mã PIN 4 số", Toast.LENGTH_SHORT).show()
+                onDismiss()
+            }) { Text("Lưu PIN") }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (hasExistingPin) {
+                    TextButton(onClick = {
+                        if (!ParserUtil.verifyPin(context, oldPin)) {
+                            errorMsg = "Nhập đúng mã PIN hiện tại để tắt!"
+                            return@TextButton
+                        }
+                        ParserUtil.clearPin(context)
+                        Toast.makeText(context, "Đã tắt khóa mã PIN", Toast.LENGTH_SHORT).show()
+                        onDismiss()
+                    }) { Text("Tắt PIN", color = Color(0xFFC62828)) }
+                }
+                TextButton(onClick = onDismiss) { Text("Đóng") }
+            }
+        }
+    )
+}
+
+@Composable
+fun VerifyPinDialog(
+    title: String,
+    onSuccess: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var pinInput by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = pinInput,
+                    onValueChange = { if (it.length <= 4) pinInput = it.filter { c -> c.isDigit() } },
+                    label = { Text("Nhập mã PIN 4 số") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (errorMsg != null) {
+                    Text(errorMsg!!, color = Color(0xFFC62828), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                if (ParserUtil.verifyPin(context, pinInput)) {
+                    onSuccess()
+                } else {
+                    errorMsg = "Sai mã PIN! Vui lòng thử lại."
+                    pinInput = ""
+                }
+            }) { Text("Xác nhận") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Hủy") } }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -521,13 +687,17 @@ fun GroupedTransactionTab(
                         FilterChip(
                             selected = type == "IN",
                             onClick = { type = "IN" },
-                            label = { Text("Nhận tiền (+)", maxLines = 1) },
+                            label = { Text("Nhận tiền (+)", maxLines = 1, fontWeight = if (type == "IN") FontWeight.Bold else FontWeight.Normal) },
+                            colors = highContrastChipColors(Color(0xFF2E7D32)),
+                            border = highContrastChipBorder(type == "IN", Color(0xFF2E7D32)),
                             modifier = Modifier.weight(1f)
                         )
                         FilterChip(
                             selected = type == "OUT",
                             onClick = { type = "OUT" },
-                            label = { Text("Chuyển tiền (-)", maxLines = 1) },
+                            label = { Text("Chuyển tiền (-)", maxLines = 1, fontWeight = if (type == "OUT") FontWeight.Bold else FontWeight.Normal) },
+                            colors = highContrastChipColors(Color(0xFFC62828)),
+                            border = highContrastChipBorder(type == "OUT", Color(0xFFC62828)),
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -575,16 +745,31 @@ fun GroupedTransactionTab(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SummaryTab(
+    db: AppDatabase,
     activeList: List<Transaction>,
     allList: List<Transaction>,
     periods: List<ClosingPeriod>,
     onPeriodsChanged: (List<ClosingPeriod>) -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var initialBalance by remember { mutableLongStateOf(ParserUtil.getInitialBalance(context)) }
     var showBalanceDialog by remember { mutableStateOf(false) }
     var showCloseDialog by remember { mutableStateOf(false) }
     var viewingPeriod by remember { mutableStateOf<ClosingPeriod?>(null) }
+    var deletingPeriod by remember { mutableStateOf<ClosingPeriod?>(null) }
+    var showDeleteAllPeriodsDialog by remember { mutableStateOf(false) }
+
+    // Trạng thái xác thực PIN dùng chung
+    var pendingPinAction by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+
+    fun runWithPin(title: String, action: () -> Unit) {
+        if (ParserUtil.hasPin(context)) {
+            pendingPinAction = title to action
+        } else {
+            action()
+        }
+    }
 
     val dayFmt = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault())
     val monthFmt = SimpleDateFormat("MM/yyyy", Locale.getDefault())
@@ -602,7 +787,6 @@ fun SummaryTab(
     val currentBalance = (totalIn + initialBalance) - totalOut
 
     LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // 1. Khối Số tiền còn lại + Điều chỉnh số dư + Chốt sổ
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -616,15 +800,16 @@ fun SummaryTab(
                         fontWeight = FontWeight.Bold,
                         color = if (currentBalance >= 0) Color(0xFF1B5E20) else Color(0xFFC62828)
                     )
-                    Text(
-                        "Tiền điều chỉnh tay: ${ParserUtil.formatVnd(initialBalance)}",
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    Text("Tiền điều chỉnh tay: ${ParserUtil.formatVnd(initialBalance)}", style = MaterialTheme.typography.bodySmall)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { showBalanceDialog = true }, modifier = Modifier.weight(1f)) {
+                        Button(
+                            onClick = { runWithPin("Xác thực để điều chỉnh số dư") { showBalanceDialog = true } },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4527A0)),
+                            modifier = Modifier.weight(1f)
+                        ) {
                             Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Điều chỉnh số dư", maxLines = 1)
+                            Text("Điều chỉnh", maxLines = 1)
                         }
                         Button(
                             onClick = { showCloseDialog = true },
@@ -640,7 +825,6 @@ fun SummaryTab(
             }
         }
 
-        // 2. Khối Tiền nhận (Ngày / Tháng / Tổng)
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -661,7 +845,6 @@ fun SummaryTab(
             }
         }
 
-        // 3. Khối Tiền chuyển ra (Ngày / Tháng / Tổng)
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -682,36 +865,95 @@ fun SummaryTab(
             }
         }
 
-        // 4. Lịch sử các kỳ đã chốt sổ
         if (periods.isNotEmpty()) {
-            item { Text("Lịch sử đã chốt sổ (Bấm để xem)", fontWeight = FontWeight.Bold) }
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Lịch sử đã chốt sổ", fontWeight = FontWeight.Bold)
+                    TextButton(
+                        onClick = { runWithPin("Xác thực để xóa tất cả lịch sử") { showDeleteAllPeriodsDialog = true } }
+                    ) {
+                        Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = Color(0xFFC62828), modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Xóa tất cả", color = Color(0xFFC62828), fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
             items(periods.reversed(), key = { it.id }) { p ->
                 Card(modifier = Modifier.fillMaxWidth(), onClick = { viewingPeriod = p }) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(p.name, fontWeight = FontWeight.Bold)
-                        Text("Nhận: +${ParserUtil.formatVnd(p.totalIn)} | Chuyển: -${ParserUtil.formatVnd(p.totalOut)}", style = MaterialTheme.typography.bodySmall)
-                        Text("Còn lại khi chốt: ${ParserUtil.formatVnd(p.remainingBalance)}", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(p.name, fontWeight = FontWeight.Bold)
+                            Text("Nhận: +${ParserUtil.formatVnd(p.totalIn)} | Chuyển: -${ParserUtil.formatVnd(p.totalOut)}", style = MaterialTheme.typography.bodySmall)
+                            Text("Còn lại khi chốt: ${ParserUtil.formatVnd(p.remainingBalance)}", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                        }
+                        IconButton(onClick = { runWithPin("Xác thực để xóa kỳ chốt sổ") { deletingPeriod = p } }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Xóa kỳ chốt sổ", tint = Color(0xFFC62828))
+                        }
                     }
                 }
             }
         }
     }
 
-    // Hộp thoại Điều chỉnh số dư (Cộng / Trừ / Đặt lại)
+    if (pendingPinAction != null) {
+        val (title, action) = pendingPinAction!!
+        VerifyPinDialog(
+            title = title,
+            onSuccess = {
+                pendingPinAction = null
+                action()
+            },
+            onDismiss = { pendingPinAction = null }
+        )
+    }
+
     if (showBalanceDialog) {
         var inputAmount by remember { mutableStateOf("") }
-        var mode by remember { mutableIntStateOf(0) } // 0: Cộng, 1: Trừ, 2: Đặt lại
+        var mode by remember { mutableIntStateOf(0) } // 0: Thêm, 1: Bớt, 2: Đặt lại
+        val activeColor = when (mode) {
+            0 -> Color(0xFF2E7D32)
+            1 -> Color(0xFFC62828)
+            else -> Color(0xFF4527A0)
+        }
 
         AlertDialog(
             onDismissRequest = { showBalanceDialog = false },
             title = { Text("Điều chỉnh số dư") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Tiền điều chỉnh hiện tại: ${ParserUtil.formatVnd(initialBalance)}", style = MaterialTheme.typography.bodySmall)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(selected = mode == 0, onClick = { mode = 0 }, label = { Text("Thêm +", maxLines = 1) }, modifier = Modifier.weight(1f))
-                        FilterChip(selected = mode == 1, onClick = { mode = 1 }, label = { Text("Bớt -", maxLines = 1) }, modifier = Modifier.weight(1f))
-                        FilterChip(selected = mode == 2, onClick = { mode = 2 }, label = { Text("Đặt lại", maxLines = 1) }, modifier = Modifier.weight(1f))
+                        FilterChip(
+                            selected = mode == 0,
+                            onClick = { mode = 0 },
+                            label = { Text("Thêm +", maxLines = 1, fontWeight = if (mode == 0) FontWeight.Bold else FontWeight.Normal) },
+                            colors = highContrastChipColors(Color(0xFF2E7D32)),
+                            border = highContrastChipBorder(mode == 0, Color(0xFF2E7D32)),
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = mode == 1,
+                            onClick = { mode = 1 },
+                            label = { Text("Bớt -", maxLines = 1, fontWeight = if (mode == 1) FontWeight.Bold else FontWeight.Normal) },
+                            colors = highContrastChipColors(Color(0xFFC62828)),
+                            border = highContrastChipBorder(mode == 1, Color(0xFFC62828)),
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = mode == 2,
+                            onClick = { mode = 2 },
+                            label = { Text("Đặt lại", maxLines = 1, fontWeight = if (mode == 2) FontWeight.Bold else FontWeight.Normal) },
+                            colors = highContrastChipColors(Color(0xFF4527A0)),
+                            border = highContrastChipBorder(mode == 2, Color(0xFF4527A0)),
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                     OutlinedTextField(
                         value = inputAmount,
@@ -725,23 +967,25 @@ fun SummaryTab(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    val value = inputAmount.toLongOrNull() ?: 0L
-                    val newBalance = when (mode) {
-                        0 -> initialBalance + value
-                        1 -> initialBalance - value
-                        else -> value
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = activeColor),
+                    onClick = {
+                        val value = inputAmount.toLongOrNull() ?: 0L
+                        val newBalance = when (mode) {
+                            0 -> initialBalance + value
+                            1 -> initialBalance - value
+                            else -> value
+                        }
+                        ParserUtil.setInitialBalance(context, newBalance)
+                        initialBalance = newBalance
+                        showBalanceDialog = false
                     }
-                    ParserUtil.setInitialBalance(context, newBalance)
-                    initialBalance = newBalance
-                    showBalanceDialog = false
-                }) { Text("Lưu") }
+                ) { Text("Lưu") }
             },
             dismissButton = { TextButton(onClick = { showBalanceDialog = false }) { Text("Hủy") } }
         )
     }
 
-    // Hộp thoại Chốt sổ
     if (showCloseDialog) {
         var periodName by remember { mutableStateOf("Tháng $thisMonthStr") }
         var carryOver by remember { mutableStateOf(true) }
@@ -792,7 +1036,81 @@ fun SummaryTab(
         )
     }
 
-    // Hộp thoại xem chi tiết kỳ đã chốt
+    if (deletingPeriod != null) {
+        val p = deletingPeriod!!
+        var deleteTxToo by remember(p) { mutableStateOf(true) }
+
+        AlertDialog(
+            onDismissRequest = { deletingPeriod = null },
+            title = { Text("Xóa kỳ: ${p.name}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Xóa sổ đã chốt này sẽ xóa luôn sheet của nó trong file Excel xuất ra.")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = deleteTxToo, onCheckedChange = { deleteTxToo = it })
+                        Text("Xóa vĩnh viễn cả giao dịch thuộc kỳ này", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+                    onClick = {
+                        if (deleteTxToo) {
+                            val toDelete = allList.filter { p.txIds.contains(it.id) }
+                            scope.launch(Dispatchers.IO) {
+                                toDelete.forEach { db.transactionDao().delete(it) }
+                            }
+                        }
+                        val updated = periods.filterNot { it.id == p.id }
+                        ParserUtil.saveClosingPeriods(context, updated)
+                        onPeriodsChanged(updated)
+                        deletingPeriod = null
+                        Toast.makeText(context, "Đã xóa kỳ: ${p.name}", Toast.LENGTH_SHORT).show()
+                    }
+                ) { Text("Xóa") }
+            },
+            dismissButton = { TextButton(onClick = { deletingPeriod = null }) { Text("Hủy") } }
+        )
+    }
+
+    if (showDeleteAllPeriodsDialog) {
+        var deleteTxToo by remember { mutableStateOf(true) }
+
+        AlertDialog(
+            onDismissRequest = { showDeleteAllPeriodsDialog = false },
+            title = { Text("Xóa tất cả lịch sử chốt sổ") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Toàn bộ ${periods.size} sổ đã chốt và các sheet tương ứng trong Excel sẽ bị xóa.")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = deleteTxToo, onCheckedChange = { deleteTxToo = it })
+                        Text("Xóa vĩnh viễn cả giao dịch thuộc các kỳ đó", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+                    onClick = {
+                        if (deleteTxToo) {
+                            val allClosedIds = periods.flatMap { it.txIds }.toSet()
+                            val toDelete = allList.filter { allClosedIds.contains(it.id) }
+                            scope.launch(Dispatchers.IO) {
+                                toDelete.forEach { db.transactionDao().delete(it) }
+                            }
+                        }
+                        ParserUtil.saveClosingPeriods(context, emptyList())
+                        onPeriodsChanged(emptyList())
+                        showDeleteAllPeriodsDialog = false
+                        Toast.makeText(context, "Đã xóa toàn bộ lịch sử chốt sổ", Toast.LENGTH_SHORT).show()
+                    }
+                ) { Text("Xóa tất cả") }
+            },
+            dismissButton = { TextButton(onClick = { showDeleteAllPeriodsDialog = false }) { Text("Hủy") } }
+        )
+    }
+
     if (viewingPeriod != null) {
         val p = viewingPeriod!!
         val pTx = allList.filter { p.txIds.contains(it.id) }
