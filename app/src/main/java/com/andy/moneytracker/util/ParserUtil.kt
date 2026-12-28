@@ -27,6 +27,17 @@ object ParserUtil {
     }
 
     fun toggleBank(context: Context, packageName: String, enabled: Boolean) {
+        private const val KEY_INITIAL_BALANCE = "initial_balance"
+
+    fun getInitialBalance(context: Context): Long {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return prefs.getLong(KEY_INITIAL_BALANCE, 0L)
+    }
+
+    fun setInitialBalance(context: Context, amount: Long) {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putLong(KEY_INITIAL_BALANCE, amount).apply()
+    }
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         val current = getAllowedBanks(context).toMutableSet()
         if (enabled) current.add(packageName) else current.remove(packageName)

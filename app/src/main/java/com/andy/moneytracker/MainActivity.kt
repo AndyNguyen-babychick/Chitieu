@@ -588,6 +588,10 @@ fun GroupedTransactionTab(
 
 @Composable
 fun SummaryTab(all: List<Transaction>) {
+    val context = LocalContext.current
+    var initialBalance by remember { mutableLongStateOf(ParserUtil.getInitialBalance(context)) }
+    var showBalanceDialog by remember { mutableStateOf(false) }
+
     val dayFmt = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault())
     val monthFmt = SimpleDateFormat("MM/yyyy", Locale.getDefault())
     val yearFmt = SimpleDateFormat("yyyy", Locale.getDefault())
@@ -595,10 +599,47 @@ fun SummaryTab(all: List<Transaction>) {
     val currentYear = yearFmt.format(Date())
     val byDay = all.groupBy { dayFmt.format(Date(it.timestamp)) }
     val byMonth = all.groupBy { monthFmt.format(Date(it.timestamp)) }
+
+    // Tính tổng toàn bộ giao dịch để ra số tiền hiện có
+    val totalInAll = all.filter { it.type == "IN" }.sumOf { it.amount }
+    val totalOutAll = all.filter { it.type == "OUT" }.sumOf { it.amount }
+    val currentBalance = (totalInAll + initialBalance) - totalOutAll
+
     val yearIn = all.filter { yearFmt.format(Date(it.timestamp)) == currentYear && it.type == "IN" }.sumOf { it.amount }
     val yearOut = all.filter { yearFmt.format(Date(it.timestamp)) == currentYear && it.type == "OUT" }.sumOf { it.amount }
 
     LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("SỐ TIỀN HIỆN CÓ", fontWeight = FontWeight.Bold)
+                        FilledTonalButton(onClick = { showBalanceDialog = true }) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Thêm tiền có sẵn")
+                        }
+                    }
+                    Text(
+                        ParserUtil.formatVnd(currentBalance),
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = if (currentBalance >= 0) Color(0xFF1B5E20) else Color(0xFFC62828)
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                    Text("Tiền có sẵn: ${ParserUtil.formatVnd(initialBalance)}", style = MaterialTheme.typography.bodySmall)
+                    Text("Tổng tiền nhận: +${ParserUtil.formatVnd(totalInAll)}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF2E7D32))
+                    Text("Tổng tiền chuyển: -${ParserUtil.formatVnd(totalOutAll)}", style = MaterialTheme.typography.bodySmall, color = Color(0xFFC62828))
+                }
+            }
+        }
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
@@ -633,6 +674,57 @@ fun SummaryTab(all: List<Transaction>) {
                 }
             }
         }
+    }
+
+    if (showBalanceDialog) {
+        var inputAmount by remember { mutableStateOf("") }
+        var isAddMode by remember { mutableStateOf(true) }
+
+        AlertDialog(
+            onDismissRequest = { showBalanceDialog = false },
+            title = { Text("Tiền có sẵn") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Hiện đang cài: ${ParserUtil.formatVnd(initialBalance)}", style = MaterialTheme.typography.bodySmall)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = isAddMode,
+                            onClick = { isAddMode = true },
+                            label = { Text("Cộng thêm (+)", maxLines = 1) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = !isAddMode,
+                            onClick = { isAddMode = false },
+                            label = { Text("Đặt lại mới", maxLines = 1) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = inputAmount,
+                        onValueChange = { inputAmount = it.filter { c -> c.isDigit() } },
+                        label = { Text("Số tiền (VNĐ)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val value = inputAmount.toLongOrNull() ?: 0L
+                    val newBalance = if (isAddMode) initialBalance + value else value
+                    ParserUtil.setInitialBalance(context, newBalance)
+                    initialBalance = newBalance
+                    showBalanceDialog = false
+                }) { Text("Lưu") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBalanceDialog = false }) { Text("Hủy") }
+            }
+        )
     }
 }
 
