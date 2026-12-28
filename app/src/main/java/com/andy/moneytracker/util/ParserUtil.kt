@@ -20,6 +20,7 @@ data class ParsedTx(
 object ParserUtil {
     private const val PREF_NAME = "bank_prefs"
     private const val KEY_ALLOWED_BANKS = "allowed_banks"
+    private const val KEY_INITIAL_BALANCE = "initial_balance"
 
     fun getAllowedBanks(context: Context): Set<String> {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -27,7 +28,11 @@ object ParserUtil {
     }
 
     fun toggleBank(context: Context, packageName: String, enabled: Boolean) {
-        private const val KEY_INITIAL_BALANCE = "initial_balance"
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val current = getAllowedBanks(context).toMutableSet()
+        if (enabled) current.add(packageName) else current.remove(packageName)
+        prefs.edit().putStringSet(KEY_ALLOWED_BANKS, current).apply()
+    }
 
     fun getInitialBalance(context: Context): Long {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -37,11 +42,6 @@ object ParserUtil {
     fun setInitialBalance(context: Context, amount: Long) {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         prefs.edit().putLong(KEY_INITIAL_BALANCE, amount).apply()
-    }
-        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val current = getAllowedBanks(context).toMutableSet()
-        if (enabled) current.add(packageName) else current.remove(packageName)
-        prefs.edit().putStringSet(KEY_ALLOWED_BANKS, current).apply()
     }
 
     fun parseText(text: String): ParsedTx? {
@@ -99,7 +99,7 @@ object ParserUtil {
 
         val accDigits = rawAccMatch ?: fallbackAcc
         val last4 = if (accDigits != null && accDigits.length >= 4) accDigits.takeLast(4) else "Khác"
-        
+
         // 4. Tìm ngày giờ giao dịch (vd: 18/12/2026 11:05)
         val dateRegex = Regex("""(\d{2}/\d{2}/\d{4})\s+(\d{2}:\d{2})""")
         val dateMatch = dateRegex.find(text)
