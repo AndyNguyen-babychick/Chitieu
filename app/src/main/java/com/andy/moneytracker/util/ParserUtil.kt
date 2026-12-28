@@ -73,11 +73,21 @@ object ParserUtil {
             else -> "OUT"
         }
 
-        // 3. Tìm 4 số đuôi tài khoản (hỗ trợ "Tài khoản chuyển: 0942048242", "TK 1234", "****5678")
+        // 3. Tìm 4 số đuôi tài khoản
         val fullAccRegex = Regex("""(?:Tài khoản(?: chuyển| nhận)?|Số tài khoản|TK|\*{2,}|x+)[\s:]*([0-9]{4,20})\b""", RegexOption.IGNORE_CASE)
-        val accDigits = fullAccRegex.find(text)?.groupValues?.get(1)
-        val last4 = if (accDigits != null && accDigits.length >= 4) accDigits.takeLast(4) else "Khác"
+        val rawAccMatch = fullAccRegex.find(text)?.groupValues?.get(1)
 
+        // Fallback khi ML Kit đọc tách 2 cột (như bill HDBank/Timo): tìm dãy 9-15 chữ số đứng riêng
+        val standaloneAccRegex = Regex("""(?<!\d)([0-9]{9,15})(?!\d)""")
+        val fallbackAcc = standaloneAccRegex.findAll(text)
+            .map { it.groupValues[1] }
+            .firstOrNull { digits ->
+                // Tránh nhầm với số tiền vừa bóc được
+                digits != amount.toString()
+            }
+
+        val accDigits = rawAccMatch ?: fallbackAcc
+        val last4 = if (accDigits != null && accDigits.length >= 4) accDigits.takeLast(4) else "Khác"
         // 4. Tìm ngày giờ giao dịch (vd: 18/12/2026 11:05)
         val dateRegex = Regex("""(\d{2}/\d{2}/\d{4})\s+(\d{2}:\d{2})""")
         val dateMatch = dateRegex.find(text)

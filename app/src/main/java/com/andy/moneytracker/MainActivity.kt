@@ -1,5 +1,7 @@
 package com.andy.moneytracker
 
+import androidx.core.content.FileProvider
+import java.io.File
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -76,7 +78,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onDismissPending = { pendingCameraTx.value = null },
                     onProcessImageUri = { uri -> processImageUri(uri, "IMAGE_SHARE") },
-                    onProcessBitmap = { bmp -> processBitmapForPreview(bmp) }
+                    onProcessCameraUri = { uri -> processCameraUri(uri) } // <<< ĐÃ SỬA: Xóa hàm lồng bên trong đây >>>
                 )
             }
         }
@@ -139,6 +141,50 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     Toast.makeText(this@MainActivity, "Lỗi đọc ảnh: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    // <<< ĐÃ DI CHUYỂN RA ĐÂY: Đặt ngang hàng với processImageUri >>>
+    private fun processCameraUri(uri: Uri) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val inputStream = contentResolver.openInputStream(uri) ?: return@launch
+                val hash = ParserUtil.computeSha256(inputStream)
+                inputStream.close()
+
+                if (db.transactionDao().isImageHashExists(hash)) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity, "⚠️ Ảnh chụp bị trùng!", Toast.LENGTH_LONG).show()
+                    }
+                    return@launch
+                }
+
+                // Đọc ảnh full độ phân giải từ file URI cho ML Kit OCR
+                val image = InputImage.fromFilePath(this@MainActivity, uri)
+                val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                val result = recognizer.process(image).await()
+                val parsed = ParserUtil.parseText(result.text)
+
+                // Tạo bitmap để hiển thị trong hộp thoại kiểm tra trước khi lưu
+                val bitmap = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                if (bitmap != null) {
+                    withContext(Dispatchers.Main) {
+                        pendingCameraTx.value = PendingCameraTx(
+                            bitmap = bitmap,
+                            hash = hash,
+                            rawText = result.text,
+                            type = parsed?.type ?: "OUT",
+                            amount = parsed?.amount ?: 0L,
+                            accountLast4 = parsed?.accountLast4 ?: "Khác",
+                            timestamp = parsed?.timestamp
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Lỗi xử lý camera: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -213,7 +259,7 @@ fun MainScreen(
     onConfirmPending: (PendingCameraTx) -> Unit,
     onDismissPending: () -> Unit,
     onProcessImageUri: (Uri) -> Unit,
-    onProcessBitmap: (Bitmap) -> Unit
+    onProcessCameraUri: (Uri) -> Unit // <<< ĐÃ SỬA: Đổi từ onProcessBitmap sang onProcessCameraUri >>>
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -227,8 +273,13 @@ fun MainScreen(
     val pickImageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let { onProcessImageUri(it) }
     }
-    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bmp ->
-        bmp?.let { onProcessBitmap(it) }
+
+    // <<< ĐÃ SỬA: Dùng TakePicture() lấy ảnh full độ phân giải >>>
+    var tempCameraUri by remember { mutableStateOf<Uri?>(null) }
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        if (success) {
+            tempCameraUri?.let { onProcessCameraUri(it) }
+        }
     }
 
     Scaffold(
@@ -242,7 +293,14 @@ fun MainScreen(
                     IconButton(onClick = { pickImageLauncher.launch("image/*") }) {
                         Icon(Icons.Default.Image, contentDescription = "Chọn ảnh bill")
                     }
-                    IconButton(onClick = { cameraLauncher.launch(null) }) {
+                    // <<< ĐÃ SỬA: Tạo file tạm qua FileProvider rồi mở Camera >>>
+                    IconButton(onClick = {
+                        val dir = File(context.cacheDir, "camera_temp").apply { mkdirs() }
+                        val photoFile = File(dir, "cam_${System.currentTimeMillis()}.jpg")
+                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
+                        tempCameraUri = uri
+                        cameraLauncher.launch(uri)
+                    }) {
                         Icon(Icons.Default.CameraAlt, contentDescription = "Chụp camera")
                     }
                     IconButton(onClick = { showBankDialog = true }) {
