@@ -12,8 +12,8 @@ android {
         applicationId = "com.andy.moneytracker"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10
-        versionName = "1.9"
+        versionCode = 11
+        versionName = "2.0"
     }
 
     signingConfigs {
@@ -50,7 +50,14 @@ android {
                 "META-INF/ASL2.0",
                 "META-INF/*.kotlin_module",
                 "META-INF/INDEX.LIST",
-                "META-INF/io.netty.versions.properties"
+                "META-INF/io.netty.versions.properties",
+                "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+                "META-INF/BCKEY.DSA",
+                "META-INF/BCKEY.SF",
+                "META-INF/BC1024KE.DSA",
+                "META-INF/BC1024KE.SF",
+                "META-INF/BC2048KE.DSA",
+                "META-INF/BC2048KE.SF"
             )
         }
     }
@@ -87,4 +94,7 @@ dependencies {
 
     // Apache POI để xuất file Excel (.xlsx) chuẩn
     implementation("org.apache.poi:poi-ooxml:5.2.5")
+
+    // SMBJ để đồng bộ thủ công 1 chiều qua NAS SMB
+    implementation("com.hierynomus:smbj:0.13.0")
 }

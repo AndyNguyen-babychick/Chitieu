@@ -107,6 +107,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleSharedImage(intent: Intent?) {
+        if (NasSmbSyncManager.getRole(this) == NasSmbSyncManager.ROLE_IN) return
         if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("image/") == true) {
             val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
             if (uri != null) processImageUri(uri, "IMAGE_SHARE")
@@ -282,9 +283,15 @@ fun MainScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var nasRole by remember { mutableStateOf(NasSmbSyncManager.getRole(context)) }
     var selectedTab by remember { mutableIntStateOf(0) }
     var showBankDialog by remember { mutableStateOf(false) }
     var showPinSettingsDialog by remember { mutableStateOf(false) }
+    var showHiddenConfigDialog by remember { mutableStateOf(false) }
+    var showHeaderPinDialog by remember { mutableStateOf(false) }
+    var viewerUnlocked by remember { mutableStateOf(!ParserUtil.hasPin(context)) }
+    var showViewerPinDialog by remember { mutableStateOf(false) }
+    var isUploadingNas by remember { mutableStateOf(false) }
     var closingPeriods by remember { mutableStateOf(ParserUtil.getClosingPeriods(context)) }
     val closedTxIds = remember(closingPeriods) { closingPeriods.flatMap { it.txIds }.toSet() }
 
@@ -292,6 +299,20 @@ fun MainScreen(
     val activeList = remember(allList, closedTxIds) { allList.filter { !closedTxIds.contains(it.id) } }
     val inList = remember(activeList) { activeList.filter { it.type == "IN" } }
     val outList = remember(activeList) { activeList.filter { it.type == "OUT" } }
+
+    fun triggerUploadToNas() {
+        if (isUploadingNas) return
+        isUploadingNas = true
+        scope.launch {
+            val initBal = ParserUtil.getInitialBalance(context)
+            val periodsNow = ParserUtil.getClosingPeriods(context)
+            val res = NasSmbSyncManager.uploadSnapshot(context, initBal, periodsNow, allList)
+            isUploadingNas = false
+            val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+            val msg = if (res.success) "Đã đẩy lên NAS lúc $timeStr" else res.message
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        }
+    }
 
     val pickImageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let { onProcessImageUri(it) }
@@ -306,95 +327,180 @@ fun MainScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    // Nút ẩn hoàn toàn để mở giao diện đặt / đổi / tắt mã PIN 4 số
+                    // Nút ẩn: chạm tiêu đề để mở cấu hình PIN 4 số, vai trò ("out"/"in") & NAS SMB
                     Text(
                         text = "Quản lý Chi Tiêu",
-                        modifier = Modifier.clickable { showPinSettingsDialog = true }
+                        modifier = Modifier.clickable {
+                            if (ParserUtil.hasPin(context)) {
+                                showHeaderPinDialog = true
+                            } else {
+                                showHiddenConfigDialog = true
+                            }
+                        }
                     )
                 },
                 actions = {
-                    IconButton(onClick = { scope.launch { ExcelExporter.exportTransactions(context, allList) } }) {
-                        Icon(Icons.Default.FileDownload, contentDescription = "Xuất Excel (.xlsx)")
-                    }
-                    IconButton(onClick = { pickImageLauncher.launch("image/*") }) {
-                        Icon(Icons.Default.Image, contentDescription = "Chọn ảnh bill")
-                    }
-                    IconButton(onClick = {
-                        val dir = File(context.cacheDir, "camera_temp").apply { mkdirs() }
-                        val photoFile = File(dir, "cam_${System.currentTimeMillis()}.jpg")
-                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
-                        tempCameraUri = uri
-                        cameraLauncher.launch(uri)
-                    }) {
-                        Icon(Icons.Default.CameraAlt, contentDescription = "Chụp camera")
-                    }
-                    IconButton(onClick = { showBankDialog = true }) {
-                        Icon(Icons.Default.AccountBalance, contentDescription = "Chọn app bank")
-                    }
-                    IconButton(onClick = {
-                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                    }) {
-                        Icon(Icons.Default.NotificationsActive, contentDescription = "Cấp quyền")
+                    if (nasRole == NasSmbSyncManager.ROLE_OUT) {
+                        IconButton(
+                            enabled = !isUploadingNas,
+                            onClick = { triggerUploadToNas() }
+                        ) {
+                            Icon(Icons.Default.CloudUpload, contentDescription = "Đồng bộ lên NAS")
+                        }
+                        IconButton(onClick = { scope.launch { ExcelExporter.exportTransactions(context, allList) } }) {
+                            Icon(Icons.Default.FileDownload, contentDescription = "Xuất Excel (.xlsx)")
+                        }
+                        IconButton(onClick = { pickImageLauncher.launch("image/*") }) {
+                            Icon(Icons.Default.Image, contentDescription = "Chọn ảnh bill")
+                        }
+                        IconButton(onClick = {
+                            val dir = File(context.cacheDir, "camera_temp").apply { mkdirs() }
+                            val photoFile = File(dir, "cam_${System.currentTimeMillis()}.jpg")
+                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
+                            tempCameraUri = uri
+                            cameraLauncher.launch(uri)
+                        }) {
+                            Icon(Icons.Default.CameraAlt, contentDescription = "Chụp camera")
+                        }
+                        IconButton(onClick = { showBankDialog = true }) {
+                            Icon(Icons.Default.AccountBalance, contentDescription = "Chọn app bank")
+                        }
+                        IconButton(onClick = {
+                            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        }) {
+                            Icon(Icons.Default.NotificationsActive, contentDescription = "Cấp quyền")
+                        }
                     }
                 }
             )
         },
         bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Default.CallReceived, null) },
-                    label = { Text("Nhận") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Default.CallMade, null) },
-                    label = { Text("Chuyển") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.Assessment, null) },
-                    label = { Text("Tổng kết") }
-                )
+            if (nasRole == NasSmbSyncManager.ROLE_OUT) {
+                NavigationBar {
+                    NavigationBarItem(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        icon = { Icon(Icons.Default.CallReceived, null) },
+                        label = { Text("Nhận") }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        icon = { Icon(Icons.Default.CallMade, null) },
+                        label = { Text("Chuyển") }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                        icon = { Icon(Icons.Default.Assessment, null) },
+                        label = { Text("Tổng kết") }
+                    )
+                }
+            } else {
+                NavigationBar {
+                    NavigationBarItem(
+                        selected = true,
+                        onClick = {},
+                        icon = { Icon(Icons.Default.Visibility, null) },
+                        label = { Text("Theo dõi") }
+                    )
+                }
             }
         }
     ) { padding ->
         Box(modifier = Modifier.padding(padding).fillMaxSize()) {
-            when (selectedTab) {
-                0 -> GroupedTransactionTab(
-                    transactions = inList,
-                    color = Color(0xFF2E7D32),
-                    onUpdate = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().update(tx) } },
-                    onDelete = { tx ->
-                        scope.launch(Dispatchers.IO) {
-                            deleteImageIfExists(tx.imagePath)
-                            db.transactionDao().delete(tx)
+            if (nasRole == NasSmbSyncManager.ROLE_IN) {
+                if (!viewerUnlocked && ParserUtil.hasPin(context)) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
+                            Text("Tab Theo dõi được bảo vệ bằng mã PIN 4 số")
+                            Button(onClick = { showViewerPinDialog = true }) {
+                                Text("Mở khóa Theo dõi")
+                            }
                         }
                     }
-                )
-                1 -> GroupedTransactionTab(
-                    transactions = outList,
-                    color = Color(0xFFC62828),
-                    onUpdate = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().update(tx) } },
-                    onDelete = { tx ->
-                        scope.launch(Dispatchers.IO) {
-                            deleteImageIfExists(tx.imagePath)
-                            db.transactionDao().delete(tx)
+                } else {
+                    ViewerFollowTab()
+                }
+            } else {
+                when (selectedTab) {
+                    0 -> GroupedTransactionTab(
+                        transactions = inList,
+                        color = Color(0xFF2E7D32),
+                        onUpdate = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().update(tx) } },
+                        onDelete = { tx ->
+                            scope.launch(Dispatchers.IO) {
+                                deleteImageIfExists(tx.imagePath)
+                                db.transactionDao().delete(tx)
+                            }
                         }
-                    }
-                )
-                2 -> SummaryTab(
-                    db = db,
-                    activeList = activeList,
-                    allList = allList,
-                    periods = closingPeriods,
-                    onPeriodsChanged = { closingPeriods = it }
-                )
+                    )
+                    1 -> GroupedTransactionTab(
+                        transactions = outList,
+                        color = Color(0xFFC62828),
+                        onUpdate = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().update(tx) } },
+                        onDelete = { tx ->
+                            scope.launch(Dispatchers.IO) {
+                                deleteImageIfExists(tx.imagePath)
+                                db.transactionDao().delete(tx)
+                            }
+                        }
+                    )
+                    2 -> SummaryTab(
+                        db = db,
+                        activeList = activeList,
+                        allList = allList,
+                        periods = closingPeriods,
+                        isUploadingNas = isUploadingNas,
+                        onUploadNas = { triggerUploadToNas() },
+                        onPeriodsChanged = { closingPeriods = it }
+                    )
+                }
             }
         }
+    }
+
+    if (showHeaderPinDialog) {
+        VerifyPinDialog(
+            title = "Xác thực mở cấu hình ẩn",
+            onSuccess = {
+                showHeaderPinDialog = false
+                showHiddenConfigDialog = true
+            },
+            onDismiss = { showHeaderPinDialog = false }
+        )
+    }
+
+    if (showViewerPinDialog) {
+        VerifyPinDialog(
+            title = "Mở khóa tab Theo dõi",
+            onSuccess = {
+                showViewerPinDialog = false
+                viewerUnlocked = true
+            },
+            onDismiss = { showViewerPinDialog = false }
+        )
+    }
+
+    if (showHiddenConfigDialog) {
+        HiddenConfigDialog(
+            onOpenPinSettings = {
+                showHiddenConfigDialog = false
+                showPinSettingsDialog = true
+            },
+            onSaved = { newRole ->
+                nasRole = newRole
+                if (newRole == NasSmbSyncManager.ROLE_IN) {
+                    viewerUnlocked = !ParserUtil.hasPin(context)
+                }
+                showHiddenConfigDialog = false
+            },
+            onDismiss = { showHiddenConfigDialog = false }
+        )
     }
 
     if (showBankDialog) {
@@ -496,6 +602,445 @@ fun MainScreen(
                 TextButton(onClick = onDismissPending) { Text("Hủy / Chụp lại") }
             }
         )
+    }
+}
+
+@Composable
+fun HiddenConfigDialog(
+    onOpenPinSettings: () -> Unit,
+    onSaved: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val initial = remember { NasSmbSyncManager.getConfig(context) }
+
+    var role by remember { mutableStateOf(initial.role) }
+    var host by remember { mutableStateOf(initial.host) }
+    var share by remember { mutableStateOf(initial.share) }
+    var path by remember { mutableStateOf(initial.path) }
+    var user by remember { mutableStateOf(initial.user) }
+    var pass by remember { mutableStateOf(initial.pass) }
+    var filename by remember { mutableStateOf(initial.filename) }
+
+    var isBusy by remember { mutableStateOf(false) }
+    var statusText by remember { mutableStateOf<String?>(null) }
+    var statusIsError by remember { mutableStateOf(false) }
+    var showDeletePinVerify by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    fun currentConfig() = NasConfig(
+        role = role,
+        host = host,
+        share = share,
+        path = path,
+        user = user,
+        pass = pass,
+        filename = filename.ifBlank { NasSmbSyncManager.DEFAULT_FILENAME }
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Cấu hình ẩn (PIN & NAS SMB)") },
+        text = {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item {
+                    OutlinedButton(
+                        onClick = onOpenPinSettings,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Pin, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (ParserUtil.hasPin(context)) "Đổi / Tắt mã PIN 4 số" else "Đặt mã PIN 4 số")
+                    }
+                }
+                item {
+                    Text("Mã vai trò thiết bị", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = role == NasSmbSyncManager.ROLE_OUT,
+                            onClick = { role = NasSmbSyncManager.ROLE_OUT },
+                            label = { Text("out (Gửi)", maxLines = 1, fontWeight = if (role == NasSmbSyncManager.ROLE_OUT) FontWeight.Bold else FontWeight.Normal) },
+                            colors = highContrastChipColors(Color(0xFF1565C0)),
+                            border = highContrastChipBorder(role == NasSmbSyncManager.ROLE_OUT, Color(0xFF1565C0)),
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = role == NasSmbSyncManager.ROLE_IN,
+                            onClick = { role = NasSmbSyncManager.ROLE_IN },
+                            label = { Text("in (Xem)", maxLines = 1, fontWeight = if (role == NasSmbSyncManager.ROLE_IN) FontWeight.Bold else FontWeight.Normal) },
+                            colors = highContrastChipColors(Color(0xFF4527A0)),
+                            border = highContrastChipBorder(role == NasSmbSyncManager.ROLE_IN, Color(0xFF4527A0)),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                item {
+                    Text("Cấu hình WD My Cloud PR4100 (SMB)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
+                }
+                item {
+                    OutlinedTextField(
+                        value = host,
+                        onValueChange = { host = it },
+                        label = { Text("Host / IP NAS (LAN hoặc VPN)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                item {
+                    OutlinedTextField(
+                        value = share,
+                        onValueChange = { share = it },
+                        label = { Text("Tên Share (VD: Public)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                item {
+                    OutlinedTextField(
+                        value = path,
+                        onValueChange = { path = it },
+                        label = { Text("Thư mục con (VD: chitieu)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                item {
+                    OutlinedTextField(
+                        value = user,
+                        onValueChange = { user = it },
+                        label = { Text("Username SMB") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                item {
+                    OutlinedTextField(
+                        value = pass,
+                        onValueChange = { pass = it },
+                        label = { Text("Password SMB") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                item {
+                    OutlinedTextField(
+                        value = filename,
+                        onValueChange = { filename = it },
+                        label = { Text("Tên file snapshot") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                item {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            enabled = !isBusy,
+                            onClick = {
+                                isBusy = true
+                                statusText = "Đang kiểm tra kết nối..."
+                                statusIsError = false
+                                val cfg = currentConfig()
+                                scope.launch {
+                                    val res = NasSmbSyncManager.testConnection(cfg)
+                                    isBusy = false
+                                    statusText = res.message
+                                    statusIsError = !res.success
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Kiểm tra", maxLines = 1)
+                        }
+                        if (role == NasSmbSyncManager.ROLE_OUT) {
+                            OutlinedButton(
+                                enabled = !isBusy,
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFC62828)),
+                                border = BorderStroke(1.dp, Color(0xFFC62828)),
+                                onClick = {
+                                    if (ParserUtil.hasPin(context)) {
+                                        showDeletePinVerify = true
+                                    } else {
+                                        showDeleteConfirm = true
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Xóa trên NAS", maxLines = 1)
+                            }
+                        }
+                    }
+                }
+                if (statusText != null) {
+                    item {
+                        Text(
+                            statusText!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (statusIsError) Color(0xFFC62828) else Color(0xFF2E7D32)
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !isBusy,
+                onClick = {
+                    val cfg = currentConfig()
+                    NasSmbSyncManager.saveConfig(context, cfg)
+                    Toast.makeText(context, "Đã lưu cấu hình (vai trò: ${cfg.role})", Toast.LENGTH_SHORT).show()
+                    onSaved(cfg.role)
+                }
+            ) { Text("Lưu") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Đóng") }
+        }
+    )
+
+    if (showDeletePinVerify) {
+        VerifyPinDialog(
+            title = "Xác thực PIN để xóa file NAS",
+            onSuccess = {
+                showDeletePinVerify = false
+                showDeleteConfirm = true
+            },
+            onDismiss = { showDeletePinVerify = false }
+        )
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("Xác nhận xóa file trên NAS") },
+            text = { Text("Bạn có chắc muốn xóa ${filename.ifBlank { NasSmbSyncManager.DEFAULT_FILENAME }} (và file .tmp nếu có) trên NAS?") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+                    onClick = {
+                        showDeleteConfirm = false
+                        val cfg = currentConfig()
+                        NasSmbSyncManager.saveConfig(context, cfg)
+                        isBusy = true
+                        statusText = "Đang xóa file trên NAS..."
+                        statusIsError = false
+                        scope.launch {
+                            val res = NasSmbSyncManager.deleteSnapshot(context)
+                            isBusy = false
+                            statusText = res.message
+                            statusIsError = !res.success
+                            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                ) { Text("Xóa vĩnh viễn") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) { Text("Hủy") }
+            }
+        )
+    }
+}
+
+@Composable
+fun ViewerFollowTab() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var snapshot by remember { mutableStateOf(NasSmbSyncManager.getCachedSnapshot(context)) }
+    var isSyncing by remember { mutableStateOf(false) }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+
+    val dateTimeFmt = remember { SimpleDateFormat("HH:mm dd/MM/yyyy", Locale.getDefault()) }
+    val dayFmt = remember { SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()) }
+    val monthFmt = remember { SimpleDateFormat("MM/yyyy", Locale.getDefault()) }
+    val todayStr = dayFmt.format(Date())
+    val thisMonthStr = monthFmt.format(Date())
+
+    val txAll = snapshot?.transactions ?: emptyList()
+    val initBal = snapshot?.initialBalance ?: 0L
+
+    val inDay = txAll.filter { it.type == "IN" && dayFmt.format(Date(it.timestamp)) == todayStr }.sumOf { it.amount }
+    val inMonth = txAll.filter { it.type == "IN" && monthFmt.format(Date(it.timestamp)) == thisMonthStr }.sumOf { it.amount }
+    val totalIn = txAll.filter { it.type == "IN" }.sumOf { it.amount }
+
+    val outDay = txAll.filter { it.type == "OUT" && dayFmt.format(Date(it.timestamp)) == todayStr }.sumOf { it.amount }
+    val outMonth = txAll.filter { it.type == "OUT" && monthFmt.format(Date(it.timestamp)) == thisMonthStr }.sumOf { it.amount }
+    val totalOut = txAll.filter { it.type == "OUT" }.sumOf { it.amount }
+    val remaining = (totalIn + initBal) - totalOut
+
+    val filteredTx = remember(txAll, searchQuery) {
+        val q = searchQuery.trim()
+        val sorted = txAll.sortedByDescending { it.timestamp }
+        if (q.isEmpty()) sorted else sorted.filter { tx ->
+            tx.content.contains(q, ignoreCase = true) ||
+                tx.counterpartyName.contains(q, ignoreCase = true) ||
+                tx.counterpartyAccount.contains(q, ignoreCase = true) ||
+                tx.amount.toString().contains(q.replace(",", "").replace(".", ""))
+        }
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val updatedLabel = if (snapshot != null && snapshot!!.updatedAt > 0L) {
+                        "Cập nhật từ Pixel lúc: ${dateTimeFmt.format(Date(snapshot!!.updatedAt))}"
+                    } else {
+                        "Chưa có dữ liệu đồng bộ từ NAS."
+                    }
+                    Text(updatedLabel, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                    Button(
+                        enabled = !isSyncing,
+                        onClick = {
+                            isSyncing = true
+                            statusMsg = null
+                            scope.launch {
+                                val res = NasSmbSyncManager.downloadSnapshot(context)
+                                isSyncing = false
+                                if (res.success && res.snapshot != null) {
+                                    snapshot = res.snapshot
+                                }
+                                statusMsg = res.message
+                                Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isSyncing) "Đang tải..." else "Đồng bộ từ NAS")
+                    }
+                    if (statusMsg != null) {
+                        Text(statusMsg!!, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("SỐ TIỀN CÒN LẠI", fontWeight = FontWeight.Bold)
+                    Text(
+                        ParserUtil.formatVnd(remaining),
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = if (remaining >= 0) Color(0xFF1B5E20) else Color(0xFFC62828)
+                    )
+                    Text("Tiền điều chỉnh tay: ${ParserUtil.formatVnd(initBal)}", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("TIỀN NHẬN (+)", fontWeight = FontWeight.Bold, color = Color(0xFF2E7D32))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Trong ngày ($todayStr):")
+                        Text("+${ParserUtil.formatVnd(inDay)}", color = Color(0xFF2E7D32))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Trong tháng ($thisMonthStr):")
+                        Text("+${ParserUtil.formatVnd(inMonth)}", color = Color(0xFF2E7D32))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Tổng đã nhận:", fontWeight = FontWeight.SemiBold)
+                        Text("+${ParserUtil.formatVnd(totalIn)}", fontWeight = FontWeight.SemiBold, color = Color(0xFF2E7D32))
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("TIỀN CHUYỂN RA (-)", fontWeight = FontWeight.Bold, color = Color(0xFFC62828))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Trong ngày ($todayStr):")
+                        Text("-${ParserUtil.formatVnd(outDay)}", color = Color(0xFFC62828))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Trong tháng ($thisMonthStr):")
+                        Text("-${ParserUtil.formatVnd(outMonth)}", color = Color(0xFFC62828))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Tổng đã chuyển ra:", fontWeight = FontWeight.SemiBold)
+                        Text("-${ParserUtil.formatVnd(totalOut)}", fontWeight = FontWeight.SemiBold, color = Color(0xFFC62828))
+                    }
+                }
+            }
+        }
+
+        item {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Tìm đối tác, STK, nội dung, số tiền...") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "Xóa tìm kiếm")
+                        }
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        if (filteredTx.isEmpty()) {
+            item {
+                Box(modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
+                    Text("Chưa có giao dịch hiển thị.", color = Color.Gray)
+                }
+            }
+        } else {
+            items(filteredTx) { tx ->
+                val isIn = tx.type == "IN"
+                val color = if (isIn) Color(0xFF2E7D32) else Color(0xFFC62828)
+                val dateOnly = dayFmt.format(Date(tx.timestamp))
+                val partnerLine = if (isIn) {
+                    "Từ: ${tx.counterpartyName} | STK: ${tx.counterpartyAccount} | $dateOnly"
+                } else {
+                    "Đến: ${tx.counterpartyName} | STK: ${tx.counterpartyAccount}"
+                }
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(
+                                (if (isIn) "+" else "-") + ParserUtil.formatVnd(tx.amount),
+                                color = color,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(tx.timestamp)),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Text(partnerLine, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = color)
+                        if (tx.content.isNotBlank()) {
+                            Text(tx.content, maxLines = 2, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -902,6 +1447,8 @@ fun SummaryTab(
     activeList: List<Transaction>,
     allList: List<Transaction>,
     periods: List<ClosingPeriod>,
+    isUploadingNas: Boolean,
+    onUploadNas: () -> Unit,
     onPeriodsChanged: (List<ClosingPeriod>) -> Unit
 ) {
     val context = LocalContext.current
@@ -973,6 +1520,16 @@ fun SummaryTab(
                             Spacer(Modifier.width(4.dp))
                             Text("Chốt sổ", maxLines = 1)
                         }
+                    }
+                    Button(
+                        enabled = !isUploadingNas,
+                        onClick = onUploadNas,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1565C0)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isUploadingNas) "Đang đẩy lên NAS..." else "Đồng bộ lên NAS", maxLines = 1)
                     }
                 }
             }
