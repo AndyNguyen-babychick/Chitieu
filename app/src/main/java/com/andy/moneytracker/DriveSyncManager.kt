@@ -364,7 +364,7 @@ object DriveSyncManager {
                 val idsArr = obj.optJSONArray("txIds")
                 if (idsArr != null) {
                     for (j in 0 until idsArr.length()) {
-                        txIds.add(idsArr.optInt(j))
+                        txIds.add(idsArr.optLong(j, 0L))
                     }
                 }
                 periods.add(
