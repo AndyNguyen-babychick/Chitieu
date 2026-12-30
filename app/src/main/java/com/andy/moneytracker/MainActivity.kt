@@ -19,6 +19,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -35,6 +36,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.lifecycleScope
 import com.andy.moneytracker.data.AppDatabase
 import com.andy.moneytracker.data.Transaction
@@ -60,8 +62,18 @@ data class PendingCameraTx(
     val type: String,
     val amount: Long,
     val accountLast4: String,
-    val timestamp: Long? = null
+    val timestamp: Long? = null,
+    val counterpartyName: String = "Không rõ",
+    val counterpartyAccount: String = "Không rõ"
 )
+
+private fun deleteImageIfExists(path: String?) {
+    if (path.isNullOrBlank()) return
+    try {
+        val f = File(path)
+        if (f.exists()) f.delete()
+    } catch (_: Exception) {}
+}
 
 class MainActivity : ComponentActivity() {
     private lateinit var db: AppDatabase
@@ -96,7 +108,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handleSharedImage(intent: Intent?) {
         if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("image/") == true) {
-            val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
             if (uri != null) processImageUri(uri, "IMAGE_SHARE")
         }
     }
@@ -122,6 +134,9 @@ class MainActivity : ComponentActivity() {
 
                 if (parsed != null) {
                     val savedPath = ParserUtil.saveImageFromUri(this@MainActivity, uri, hash)
+                    val txTime = parsed.timestamp ?: System.currentTimeMillis()
+                    val partnerInfo = ParserUtil.extractCounterparty(result.text, parsed.type, txTime, parsed.accountLast4)
+                    val partnerNote = ParserUtil.formatCounterpartyNote(partnerInfo, parsed.type)
                     val timeLabel = if (parsed.timestamp != null) {
                         " [GD: ${SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(parsed.timestamp))}]"
                     } else ""
@@ -131,11 +146,11 @@ class MainActivity : ComponentActivity() {
                             amount = parsed.amount,
                             accountLast4 = parsed.accountLast4,
                             bankPackage = "OCR_IMAGE",
-                            rawContent = "${result.text}$timeLabel",
+                            rawContent = "$partnerNote\n${result.text}$timeLabel",
                             source = source,
                             imageHash = hash,
                             imagePath = savedPath,
-                            timestamp = parsed.timestamp ?: System.currentTimeMillis()
+                            timestamp = txTime
                         )
                     )
                     withContext(Dispatchers.Main) {
@@ -175,15 +190,21 @@ class MainActivity : ComponentActivity() {
 
                 val bitmap = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
                 if (bitmap != null) {
+                    val resolvedType = parsed?.type ?: "OUT"
+                    val resolvedLast4 = parsed?.accountLast4 ?: "Khác"
+                    val resolvedTime = parsed?.timestamp ?: System.currentTimeMillis()
+                    val partnerInfo = ParserUtil.extractCounterparty(result.text, resolvedType, resolvedTime, resolvedLast4)
                     withContext(Dispatchers.Main) {
                         pendingCameraTx.value = PendingCameraTx(
                             bitmap = bitmap,
                             hash = hash,
                             rawText = result.text,
-                            type = parsed?.type ?: "OUT",
+                            type = resolvedType,
                             amount = parsed?.amount ?: 0L,
-                            accountLast4 = parsed?.accountLast4 ?: "Khác",
-                            timestamp = parsed?.timestamp
+                            accountLast4 = resolvedLast4,
+                            timestamp = parsed?.timestamp,
+                            counterpartyName = partnerInfo.name,
+                            counterpartyAccount = partnerInfo.account
                         )
                     }
                 }
@@ -199,6 +220,15 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             val savedPath = ParserUtil.saveBitmapToFile(this@MainActivity, pending.bitmap, pending.hash)
             val txTime = pending.timestamp ?: System.currentTimeMillis()
+            val dateStr = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()).format(Date(txTime))
+            val partnerInfo = com.andy.moneytracker.util.CounterpartyInfo(
+                name = pending.counterpartyName.ifBlank { "Không rõ" },
+                account = pending.counterpartyAccount.ifBlank {
+                    if (pending.accountLast4 != "Khác") "*${pending.accountLast4}" else "Không rõ"
+                },
+                dateStr = dateStr
+            )
+            val partnerNote = ParserUtil.formatCounterpartyNote(partnerInfo, pending.type)
             val timeNote = if (pending.timestamp != null) {
                 " [GD trên bill: ${SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(pending.timestamp))}]"
             } else ""
@@ -208,7 +238,7 @@ class MainActivity : ComponentActivity() {
                     amount = pending.amount,
                     accountLast4 = pending.accountLast4,
                     bankPackage = "CAMERA_OCR",
-                    rawContent = "${pending.rawText}$timeNote",
+                    rawContent = "$partnerNote\n${pending.rawText}$timeNote",
                     source = "CAMERA",
                     imageHash = pending.hash,
                     imagePath = savedPath,
@@ -283,7 +313,7 @@ fun MainScreen(
                     )
                 },
                 actions = {
-                    IconButton(onClick = { ExcelExporter.exportTransactions(context, allList) }) {
+                    IconButton(onClick = { scope.launch { ExcelExporter.exportTransactions(context, allList) } }) {
                         Icon(Icons.Default.FileDownload, contentDescription = "Xuất Excel (.xlsx)")
                     }
                     IconButton(onClick = { pickImageLauncher.launch("image/*") }) {
@@ -338,13 +368,23 @@ fun MainScreen(
                     transactions = inList,
                     color = Color(0xFF2E7D32),
                     onUpdate = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().update(tx) } },
-                    onDelete = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().delete(tx) } }
+                    onDelete = { tx ->
+                        scope.launch(Dispatchers.IO) {
+                            deleteImageIfExists(tx.imagePath)
+                            db.transactionDao().delete(tx)
+                        }
+                    }
                 )
                 1 -> GroupedTransactionTab(
                     transactions = outList,
                     color = Color(0xFFC62828),
                     onUpdate = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().update(tx) } },
-                    onDelete = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().delete(tx) } }
+                    onDelete = { tx ->
+                        scope.launch(Dispatchers.IO) {
+                            deleteImageIfExists(tx.imagePath)
+                            db.transactionDao().delete(tx)
+                        }
+                    }
                 )
                 2 -> SummaryTab(
                     db = db,
@@ -369,6 +409,8 @@ fun MainScreen(
         var amountStr by remember(pendingTx) { mutableStateOf(if (pendingTx.amount > 0) pendingTx.amount.toString() else "") }
         var last4Str by remember(pendingTx) { mutableStateOf(pendingTx.accountLast4) }
         var type by remember(pendingTx) { mutableStateOf(pendingTx.type) }
+        var partnerNameStr by remember(pendingTx) { mutableStateOf(pendingTx.counterpartyName) }
+        var partnerAccStr by remember(pendingTx) { mutableStateOf(pendingTx.counterpartyAccount) }
         val dateLabel = if (pendingTx.timestamp != null) {
             SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(pendingTx.timestamp))
         } else "Không đọc được (dùng giờ hiện tại)"
@@ -381,7 +423,7 @@ fun MainScreen(
                     Image(
                         bitmap = pendingTx.bitmap.asImageBitmap(),
                         contentDescription = "Ảnh vừa chụp",
-                        modifier = Modifier.fillMaxWidth().height(160.dp)
+                        modifier = Modifier.fillMaxWidth().height(140.dp)
                     )
                     Text("Thời gian trên bill: $dateLabel", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -412,6 +454,20 @@ fun MainScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
+                        value = partnerNameStr,
+                        onValueChange = { partnerNameStr = it },
+                        label = { Text(if (type == "IN") "Tên người chuyển" else "Tên người nhận") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = partnerAccStr,
+                        onValueChange = { partnerAccStr = it },
+                        label = { Text(if (type == "IN") "STK người chuyển" else "STK người nhận") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
                         value = last4Str,
                         onValueChange = { last4Str = it },
                         label = { Text("4 số đuôi TK") },
@@ -424,7 +480,15 @@ fun MainScreen(
                 Button(onClick = {
                     val amt = amountStr.toLongOrNull() ?: 0L
                     if (amt > 0) {
-                        onConfirmPending(pendingTx.copy(type = type, amount = amt, accountLast4 = last4Str.ifBlank { "Khác" }))
+                        onConfirmPending(
+                            pendingTx.copy(
+                                type = type,
+                                amount = amt,
+                                accountLast4 = last4Str.ifBlank { "Khác" },
+                                counterpartyName = partnerNameStr.ifBlank { "Không rõ" },
+                                counterpartyAccount = partnerAccStr.ifBlank { "Không rõ" }
+                            )
+                        )
                     }
                 }) { Text("Xác nhận lưu") }
             },
@@ -572,61 +636,150 @@ fun GroupedTransactionTab(
     onUpdate: (Transaction) -> Unit,
     onDelete: (Transaction) -> Unit
 ) {
-    val grouped = transactions.groupBy { it.accountLast4 }
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedMonth by remember { mutableStateOf("Tất cả") }
     var previewImagePath by remember { mutableStateOf<String?>(null) }
     var editingTx by remember { mutableStateOf<Transaction?>(null) }
     var deletingTx by remember { mutableStateOf<Transaction?>(null) }
 
-    if (transactions.isEmpty()) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("Chưa có giao dịch nào trong kỳ này.", color = Color.Gray)
-        }
-        return
+    val monthFmt = remember { SimpleDateFormat("MM/yyyy", Locale.getDefault()) }
+    val availableMonths = remember(transactions) {
+        transactions
+            .sortedByDescending { it.timestamp }
+            .map { monthFmt.format(Date(it.timestamp)) }
+            .distinct()
     }
 
-    LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        grouped.forEach { (last4, items) ->
-            val groupTotal = items.sumOf { it.amount }
-            item {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("TK đuôi: *$last4", fontWeight = FontWeight.Bold)
-                        Text(ParserUtil.formatVnd(groupTotal), color = color, fontWeight = FontWeight.Bold)
+    val filteredTransactions = remember(transactions, searchQuery, selectedMonth) {
+        val q = searchQuery.trim()
+        transactions.filter { tx ->
+            val matchMonth = selectedMonth == "Tất cả" || monthFmt.format(Date(tx.timestamp)) == selectedMonth
+            if (!matchMonth) return@filter false
+            if (q.isEmpty()) return@filter true
+            val partner = ParserUtil.extractCounterparty(tx.rawContent, tx.type, tx.timestamp, tx.accountLast4)
+            tx.rawContent.contains(q, ignoreCase = true) ||
+                tx.accountLast4.contains(q, ignoreCase = true) ||
+                tx.amount.toString().contains(q.replace(",", "").replace(".", "")) ||
+                partner.name.contains(q, ignoreCase = true) ||
+                partner.account.contains(q, ignoreCase = true)
+        }
+    }
+
+    val grouped = filteredTransactions.groupBy { it.accountLast4 }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Thanh tìm kiếm & lọc tháng luôn hiển thị (kể cả khi kết quả lọc rỗng)
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Tìm tên, STK, đuôi TK, số tiền...") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "Xóa tìm kiếm")
+                        }
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (availableMonths.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    item {
+                        FilterChip(
+                            selected = selectedMonth == "Tất cả",
+                            onClick = { selectedMonth = "Tất cả" },
+                            label = { Text("Tất cả", maxLines = 1, fontWeight = if (selectedMonth == "Tất cả") FontWeight.Bold else FontWeight.Normal) },
+                            colors = highContrastChipColors(color),
+                            border = highContrastChipBorder(selectedMonth == "Tất cả", color)
+                        )
+                    }
+                    items(availableMonths, key = { it }) { m ->
+                        FilterChip(
+                            selected = selectedMonth == m,
+                            onClick = { selectedMonth = m },
+                            label = { Text(m, maxLines = 1, fontWeight = if (selectedMonth == m) FontWeight.Bold else FontWeight.Normal) },
+                            colors = highContrastChipColors(color),
+                            border = highContrastChipBorder(selectedMonth == m, color)
+                        )
                     }
                 }
             }
-            items(items, key = { it.id }) { tx ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = { if (tx.imagePath != null) previewImagePath = tx.imagePath }
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(ParserUtil.formatVnd(tx.amount), color = color, fontWeight = FontWeight.SemiBold)
-                                Text(SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(tx.timestamp)), style = MaterialTheme.typography.bodySmall)
-                            }
-                            Text(tx.rawContent, maxLines = 2, style = MaterialTheme.typography.bodySmall)
-                            if (tx.imagePath != null) {
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    "📎 Đã lưu ảnh (Bấm để xem)",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
+        }
+
+        if (filteredTransactions.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    if (transactions.isEmpty()) "Chưa có giao dịch nào trong kỳ này." else "Không tìm thấy giao dịch phù hợp.",
+                    color = Color.Gray
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                grouped.forEach { (last4, items) ->
+                    val groupTotal = items.sumOf { it.amount }
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("TK đuôi: *$last4", fontWeight = FontWeight.Bold)
+                                Text(ParserUtil.formatVnd(groupTotal), color = color, fontWeight = FontWeight.Bold)
                             }
                         }
-                        IconButton(onClick = { editingTx = tx }) {
-                            Icon(Icons.Default.Edit, contentDescription = "Chỉnh sửa", tint = MaterialTheme.colorScheme.primary)
+                    }
+                    items(items, key = { it.id }) { tx ->
+                        val partnerInfo = remember(tx.id, tx.rawContent, tx.type, tx.timestamp, tx.accountLast4) {
+                            ParserUtil.extractCounterparty(tx.rawContent, tx.type, tx.timestamp, tx.accountLast4)
                         }
-                        IconButton(onClick = { deletingTx = tx }) {
-                            Icon(Icons.Default.Delete, contentDescription = "Xóa giao dịch", tint = Color(0xFFB71C1C))
+                        val partnerLine = ParserUtil.formatCounterpartyNote(partnerInfo, tx.type)
+
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { if (tx.imagePath != null) previewImagePath = tx.imagePath }
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(ParserUtil.formatVnd(tx.amount), color = color, fontWeight = FontWeight.SemiBold)
+                                        Text(SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(tx.timestamp)), style = MaterialTheme.typography.bodySmall)
+                                    }
+                                    Text(
+                                        partnerLine,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = color
+                                    )
+                                    Text(tx.rawContent, maxLines = 2, style = MaterialTheme.typography.bodySmall)
+                                    if (tx.imagePath != null) {
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            "📎 Đã lưu ảnh (Bấm để xem)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = { editingTx = tx }) {
+                                    Icon(Icons.Default.Edit, contentDescription = "Chỉnh sửa", tint = MaterialTheme.colorScheme.primary)
+                                }
+                                IconButton(onClick = { deletingTx = tx }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Xóa giao dịch", tint = Color(0xFFB71C1C))
+                                }
+                            }
                         }
                     }
                 }
@@ -1059,7 +1212,10 @@ fun SummaryTab(
                         if (deleteTxToo) {
                             val toDelete = allList.filter { p.txIds.contains(it.id) }
                             scope.launch(Dispatchers.IO) {
-                                toDelete.forEach { db.transactionDao().delete(it) }
+                                toDelete.forEach {
+                                    deleteImageIfExists(it.imagePath)
+                                    db.transactionDao().delete(it)
+                                }
                             }
                         }
                         val updated = periods.filterNot { it.id == p.id }
@@ -1097,7 +1253,10 @@ fun SummaryTab(
                             val allClosedIds = periods.flatMap { it.txIds }.toSet()
                             val toDelete = allList.filter { allClosedIds.contains(it.id) }
                             scope.launch(Dispatchers.IO) {
-                                toDelete.forEach { db.transactionDao().delete(it) }
+                                toDelete.forEach {
+                                    deleteImageIfExists(it.imagePath)
+                                    db.transactionDao().delete(it)
+                                }
                             }
                         }
                         ParserUtil.saveClosingPeriods(context, emptyList())

@@ -14,6 +14,7 @@ import java.io.InputStream
 import java.security.MessageDigest
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 data class ParsedTx(
@@ -21,6 +22,12 @@ data class ParsedTx(
     val amount: Long,
     val accountLast4: String,
     val timestamp: Long? = null
+)
+
+data class CounterpartyInfo(
+    val name: String,
+    val account: String,
+    val dateStr: String
 )
 
 data class ClosingPeriod(
@@ -178,31 +185,47 @@ object ParserUtil {
     }
 
     fun parseText(text: String): ParsedTx? {
-        // 1. Tìm số tiền (hỗ trợ +/-, nhãn "Số tiền", "10,000 VND", "10.000 đ", "10 000 VND")
-        val signRegex = Regex("""([+-])\s*([0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]+)\s*(?:VND|VNĐ|đ|Đ)?""", RegexOption.IGNORE_CASE)
-        val labelAmountRegex = Regex("""(?:Số tiền(?: chuyển| nhận| giao dịch)?|So tien|Tổng tiền|Amount)[:\s]*([0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]+)\s*(?:VND|VNĐ|đ|Đ)?""", RegexOption.IGNORE_CASE)
-        val plainVndRegex = Regex("""([0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]{4,})\s*(?:VND|VNĐ|đ|Đ)\b""", RegexOption.IGNORE_CASE)
+        // 1. Tìm số tiền (ưu tiên nhãn "Số tiền" -> số kèm đơn vị VND/đ -> dấu +/- có phân cách hoặc đơn vị -> số có dấu phân cách)
+        val labelAmountRegex = Regex(
+            """(?:Số tiền(?: chuyển| nhận| giao dịch)?|So tien(?: chuyen| nhan| giao dich)?|Tổng tiền|Tong tien|Amount)[:\s]*([+-])?\s*([0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]+)\s*(?:VND|VNĐ|đ|Đ)?""",
+            RegexOption.IGNORE_CASE
+        )
+        val plainVndRegex = Regex(
+            """([+-])?\s*([0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]{4,})\s*(?:VND|VNĐ|đ|Đ)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        val signRegex = Regex(
+            """([+-])\s*([0-9]{1,3}(?:[.,\s][0-9]{3})+|[0-9]+\s*(?:VND|VNĐ|đ|Đ))""",
+            RegexOption.IGNORE_CASE
+        )
         val looseGroupedRegex = Regex("""\b([0-9]{1,3}(?:[.,][0-9]{3})+)\b""")
 
-        val signMatch = signRegex.find(text)
         val labelMatch = labelAmountRegex.find(text)
         val plainMatch = plainVndRegex.find(text)
+        val signMatch = signRegex.find(text)
         val looseMatch = looseGroupedRegex.find(text)
 
+        fun cleanDigits(raw: String): String =
+            raw.replace(Regex("""(?:VND|VNĐ|đ|Đ)""", RegexOption.IGNORE_CASE), "")
+                .replace(".", "")
+                .replace(",", "")
+                .replace(" ", "")
+                .trim()
+
         val rawNum: String
-        val signHint: String?
+        var signHint: String?
         when {
-            signMatch != null -> {
-                signHint = signMatch.groupValues[1]
-                rawNum = signMatch.groupValues[2]
-            }
             labelMatch != null -> {
-                signHint = null
-                rawNum = labelMatch.groupValues[1]
+                signHint = labelMatch.groupValues[1].ifBlank { null }
+                rawNum = labelMatch.groupValues[2]
             }
             plainMatch != null -> {
-                signHint = null
-                rawNum = plainMatch.groupValues[1]
+                signHint = plainMatch.groupValues[1].ifBlank { null }
+                rawNum = plainMatch.groupValues[2]
+            }
+            signMatch != null -> {
+                signHint = signMatch.groupValues[1].ifBlank { null }
+                rawNum = signMatch.groupValues[2]
             }
             looseMatch != null -> {
                 signHint = null
@@ -211,20 +234,34 @@ object ParserUtil {
             else -> return null
         }
 
-        val amount = rawNum.replace(".", "").replace(",", "").replace(" ", "").toLongOrNull() ?: return null
+        val amountDigits = cleanDigits(rawNum)
+        val amount = amountDigits.toLongOrNull() ?: return null
         if (amount <= 0) return null
 
-        // 2. Xác định loại giao dịch (Nhận hay Chuyển) — hỗ trợ cả tiếng Việt không dấu
+        // Giữ signHint nếu signMatch khớp cùng số tiền nhưng nhãn/đơn vị không có dấu ở trước
+        if (signHint == null && signMatch != null && cleanDigits(signMatch.groupValues[2]) == amountDigits) {
+            signHint = signMatch.groupValues[1].ifBlank { null }
+        }
+
+        // 2. Xác định loại giao dịch (Nhận hay Chuyển) — không ép OUT chỉ vì có "tài khoản nguồn/đích"
         val lower = text.lowercase(Locale.ROOT)
         val type = when {
             signHint == "+" -> "IN"
             signHint == "-" -> "OUT"
-            lower.contains("chuyển") || lower.contains("chuyen tien") ||
-                lower.contains("trừ") || lower.contains("thanh toán") ||
-                lower.contains("tài khoản nguồn") || lower.contains("tai khoan nguon") ||
-                lower.contains("tài khoản đích") || lower.contains("tai khoan dich") -> "OUT"
-            lower.contains("nhận") || lower.contains("nhan tien") ||
+            lower.contains("nhận tiền") || lower.contains("nhan tien") ||
+                lower.contains("tiền vào") || lower.contains("tien vao") ||
+                lower.contains("nhận từ") || lower.contains("nhan tu") ||
+                lower.contains("chuyển vào") || lower.contains("chuyen vao") ||
+                lower.contains("hoàn tiền") || lower.contains("hoan tien") ||
                 lower.contains("cộng") -> "IN"
+            lower.contains("chuyển tiền") || lower.contains("chuyen tien") ||
+                lower.contains("chuyển khoản") || lower.contains("chuyen khoan") ||
+                lower.contains("trừ") || lower.contains("thanh toán") ||
+                lower.contains("thanh toan") || lower.contains("rút tiền") ||
+                lower.contains("rut tien") || lower.contains("gửi đến") ||
+                lower.contains("gui den") -> "OUT"
+            lower.contains("nhận") -> "IN"
+            lower.contains("chuyển") -> "OUT"
             else -> "OUT"
         }
 
@@ -257,6 +294,73 @@ object ParserUtil {
         } catch (_: Exception) { null }
 
         return ParsedTx(type, amount, last4, parsedTime)
+    }
+
+    fun extractCounterparty(
+        text: String,
+        type: String,
+        timestamp: Long,
+        fallbackLast4: String = "Khác"
+    ): CounterpartyInfo {
+        val dateStr = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()).format(Date(timestamp))
+        val fallbackAcc = if (fallbackLast4.isNotBlank() && fallbackLast4 != "Khác") "*$fallbackLast4" else "Không rõ"
+
+        // Nếu text đã có dòng chuẩn hóa "Từ: ... | STK: ..." hoặc "Đến: ... | STK: ..."
+        val preformattedRegex = Regex(
+            """(?:Từ|Đến)\s*:\s*([^|\n]+?)\s*\|\s*STK\s*:\s*([^|\n]+?)(?:\s*\|\s*([0-9]{2}/[0-9]{2}/[0-9]{4}))?(?:\n|$)""",
+            RegexOption.IGNORE_CASE
+        )
+        preformattedRegex.find(text)?.let { m ->
+            val n = m.groupValues[1].trim().ifBlank { "Không rõ" }
+            val a = m.groupValues[2].trim().ifBlank { fallbackAcc }
+            val d = m.groupValues[3].trim().ifBlank { dateStr }
+            return CounterpartyInfo(n, a, d)
+        }
+
+        val nameLabels = if (type == "IN") {
+            """(?:Tên người chuyển|Ten nguoi chuyen|Người chuyển|Nguoi chuyen|Người gửi|Nguoi gui|Từ tên|Tu ten|Sender|Từ|Tu)"""
+        } else {
+            """(?:Tên người thụ hưởng|Ten nguoi thu huong|Người thụ hưởng|Nguoi thu huong|Đơn vị thụ hưởng|Don vi thu huong|Tên người nhận|Ten nguoi nhan|Người nhận|Nguoi nhan|Beneficiary|Receiver|Đến tên|Den ten|Đến|Den)"""
+        }
+        val accLabels = if (type == "IN") {
+            """(?:STK người chuyển|STK nguoi chuyen|STK gửi|STK gui|Từ tài khoản|Tu tai khoan|Tài khoản nguồn|Tai khoan nguon|TK nguồn|TK nguon|Số tài khoản|So tai khoan|STK)"""
+        } else {
+            """(?:STK người nhận|STK nguoi nhan|STK thụ hưởng|STK thu huong|Tài khoản đích|Tai khoan dich|TK đích|TK dich|Tài khoản nhận|Tai khoan nhan|TK nhận|TK nhan|Số tài khoản|So tai khoan|STK)"""
+        }
+
+        val nameRegex = Regex(
+            """$nameLabels\s*[:\-]\s*([A-Za-zÀ-ỹĐđ0-9 .,'&()-]{2,60})""",
+            RegexOption.IGNORE_CASE
+        )
+        val accRegex = Regex(
+            """$accLabels\s*[:\-]?\s*([*xX0-9 -]{4,24})""",
+            RegexOption.IGNORE_CASE
+        )
+
+        val rawName = nameRegex.find(text)?.groupValues?.get(1)
+            ?.split(Regex("""\||\n|(?:\s+STK\b)|(?:\s+So\s+tai\s+khoan\b)|(?:\s+Số\s+tài\s+khoản\b)""", RegexOption.IGNORE_CASE))
+            ?.firstOrNull()
+            ?.trim()
+            ?.takeIf { it.length >= 2 }
+
+        val rawAcc = accRegex.find(text)?.groupValues?.get(1)
+            ?.replace(" ", "")
+            ?.trim()
+            ?.takeIf { it.count { c -> c.isDigit() } >= 4 }
+
+        return CounterpartyInfo(
+            name = rawName ?: "Không rõ",
+            account = rawAcc ?: fallbackAcc,
+            dateStr = dateStr
+        )
+    }
+
+    fun formatCounterpartyNote(info: CounterpartyInfo, type: String): String {
+        return if (type == "IN") {
+            "Từ: ${info.name} | STK: ${info.account} | ${info.dateStr}"
+        } else {
+            "Đến: ${info.name} | STK: ${info.account}"
+        }
     }
 
     fun computeSha256(inputStream: InputStream): String {
