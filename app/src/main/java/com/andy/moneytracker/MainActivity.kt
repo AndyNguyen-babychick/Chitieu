@@ -159,6 +159,7 @@ class MainActivity : ComponentActivity() {
                             timestamp = txTime
                         )
                     )
+                    DriveSyncManager.markDirtyAndScheduleSync(this@MainActivity)
                     withContext(Dispatchers.Main) {
                         Toast.makeText(this@MainActivity, "✅ Đã ghi nhận: ${ParserUtil.formatVnd(parsed.amount)}", Toast.LENGTH_SHORT).show()
                     }
@@ -1106,6 +1107,7 @@ fun ViewerFollowTab() {
                     }
                 }
             }
+        }
         }
         PullToRefreshContainer(
             state = pullState,
