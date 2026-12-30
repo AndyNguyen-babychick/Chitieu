@@ -360,7 +360,7 @@ object DriveSyncManager {
         if (periodsArr != null) {
             for (i in 0 until periodsArr.length()) {
                 val obj = periodsArr.optJSONObject(i) ?: continue
-                val txIds = mutableListOf<Int>()
+                val txIds = mutableListOf<Long>()
                 val idsArr = obj.optJSONArray("txIds")
                 if (idsArr != null) {
                     for (j in 0 until idsArr.length()) {
