@@ -25,11 +25,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshContainer
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -44,6 +47,8 @@ import com.andy.moneytracker.util.ClosingPeriod
 import com.andy.moneytracker.util.ExcelExporter
 import com.andy.moneytracker.util.ParserUtil
 import com.andy.moneytracker.util.ThousandSeparatorTransformation
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.common.api.ApiException
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -107,7 +112,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleSharedImage(intent: Intent?) {
-        if (NasSmbSyncManager.getRole(this) == NasSmbSyncManager.ROLE_IN) return
+        if (DriveSyncManager.getRole(this) == DriveSyncManager.ROLE_IN) return
         if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("image/") == true) {
             val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
             if (uri != null) processImageUri(uri, "IMAGE_SHARE")
@@ -246,6 +251,7 @@ class MainActivity : ComponentActivity() {
                     timestamp = txTime
                 )
             )
+            DriveSyncManager.markDirtyAndScheduleSync(this@MainActivity)
             withContext(Dispatchers.Main) {
                 Toast.makeText(this@MainActivity, "✅ Đã xác nhận & lưu: ${ParserUtil.formatVnd(pending.amount)}", Toast.LENGTH_SHORT).show()
             }
@@ -283,7 +289,7 @@ fun MainScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var nasRole by remember { mutableStateOf(NasSmbSyncManager.getRole(context)) }
+    var syncRole by remember { mutableStateOf(DriveSyncManager.getRole(context)) }
     var selectedTab by remember { mutableIntStateOf(0) }
     var showBankDialog by remember { mutableStateOf(false) }
     var showPinSettingsDialog by remember { mutableStateOf(false) }
@@ -291,7 +297,9 @@ fun MainScreen(
     var showHeaderPinDialog by remember { mutableStateOf(false) }
     var viewerUnlocked by remember { mutableStateOf(!ParserUtil.hasPin(context)) }
     var showViewerPinDialog by remember { mutableStateOf(false) }
-    var isUploadingNas by remember { mutableStateOf(false) }
+    var isUploadingDrive by remember { mutableStateOf(false) }
+    var lastSyncAt by remember { mutableLongStateOf(DriveSyncManager.getLastSyncAt(context)) }
+    var isDirty by remember { mutableStateOf(DriveSyncManager.isDirty(context)) }
     var closingPeriods by remember { mutableStateOf(ParserUtil.getClosingPeriods(context)) }
     val closedTxIds = remember(closingPeriods) { closingPeriods.flatMap { it.txIds }.toSet() }
 
@@ -300,16 +308,29 @@ fun MainScreen(
     val inList = remember(activeList) { activeList.filter { it.type == "IN" } }
     val outList = remember(activeList) { activeList.filter { it.type == "OUT" } }
 
-    fun triggerUploadToNas() {
-        if (isUploadingNas) return
-        isUploadingNas = true
+    val authRecoverLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { }
+
+    fun refreshSyncMeta() {
+        lastSyncAt = DriveSyncManager.getLastSyncAt(context)
+        isDirty = DriveSyncManager.isDirty(context)
+    }
+
+    fun triggerUploadToDrive() {
+        if (isUploadingDrive) return
+        isUploadingDrive = true
         scope.launch {
             val initBal = ParserUtil.getInitialBalance(context)
             val periodsNow = ParserUtil.getClosingPeriods(context)
-            val res = NasSmbSyncManager.uploadSnapshot(context, initBal, periodsNow, allList)
-            isUploadingNas = false
+            val res = DriveSyncManager.uploadSnapshot(context, initBal, periodsNow, allList)
+            isUploadingDrive = false
+            refreshSyncMeta()
+            if (res.recoverableIntent != null) {
+                authRecoverLauncher.launch(res.recoverableIntent)
+            }
             val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-            val msg = if (res.success) "Đã đẩy lên NAS lúc $timeStr" else res.message
+            val msg = if (res.success) "Đã đẩy lên Drive lúc $timeStr" else res.message
             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         }
     }
@@ -327,7 +348,7 @@ fun MainScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    // Nút ẩn: chạm tiêu đề để mở cấu hình PIN 4 số, vai trò ("out"/"in") & NAS SMB
+                    // Nút ẩn: chạm tiêu đề để mở cấu hình PIN 4 số, vai trò ("out"/"in") & Google Drive
                     Text(
                         text = "Quản lý Chi Tiêu",
                         modifier = Modifier.clickable {
@@ -340,13 +361,7 @@ fun MainScreen(
                     )
                 },
                 actions = {
-                    if (nasRole == NasSmbSyncManager.ROLE_OUT) {
-                        IconButton(
-                            enabled = !isUploadingNas,
-                            onClick = { triggerUploadToNas() }
-                        ) {
-                            Icon(Icons.Default.CloudUpload, contentDescription = "Đồng bộ lên NAS")
-                        }
+                    if (syncRole == DriveSyncManager.ROLE_OUT) {
                         IconButton(onClick = { scope.launch { ExcelExporter.exportTransactions(context, allList) } }) {
                             Icon(Icons.Default.FileDownload, contentDescription = "Xuất Excel (.xlsx)")
                         }
@@ -375,7 +390,7 @@ fun MainScreen(
             )
         },
         bottomBar = {
-            if (nasRole == NasSmbSyncManager.ROLE_OUT) {
+            if (syncRole == DriveSyncManager.ROLE_OUT) {
                 NavigationBar {
                     NavigationBarItem(
                         selected = selectedTab == 0,
@@ -409,7 +424,7 @@ fun MainScreen(
         }
     ) { padding ->
         Box(modifier = Modifier.padding(padding).fillMaxSize()) {
-            if (nasRole == NasSmbSyncManager.ROLE_IN) {
+            if (syncRole == DriveSyncManager.ROLE_IN) {
                 if (!viewerUnlocked && ParserUtil.hasPin(context)) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Column(
@@ -431,22 +446,38 @@ fun MainScreen(
                     0 -> GroupedTransactionTab(
                         transactions = inList,
                         color = Color(0xFF2E7D32),
-                        onUpdate = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().update(tx) } },
+                        onUpdate = { tx ->
+                            scope.launch(Dispatchers.IO) {
+                                db.transactionDao().update(tx)
+                                DriveSyncManager.markDirtyAndScheduleSync(context)
+                                withContext(Dispatchers.Main) { refreshSyncMeta() }
+                            }
+                        },
                         onDelete = { tx ->
                             scope.launch(Dispatchers.IO) {
                                 deleteImageIfExists(tx.imagePath)
                                 db.transactionDao().delete(tx)
+                                DriveSyncManager.markDirtyAndScheduleSync(context)
+                                withContext(Dispatchers.Main) { refreshSyncMeta() }
                             }
                         }
                     )
                     1 -> GroupedTransactionTab(
                         transactions = outList,
                         color = Color(0xFFC62828),
-                        onUpdate = { tx -> scope.launch(Dispatchers.IO) { db.transactionDao().update(tx) } },
+                        onUpdate = { tx ->
+                            scope.launch(Dispatchers.IO) {
+                                db.transactionDao().update(tx)
+                                DriveSyncManager.markDirtyAndScheduleSync(context)
+                                withContext(Dispatchers.Main) { refreshSyncMeta() }
+                            }
+                        },
                         onDelete = { tx ->
                             scope.launch(Dispatchers.IO) {
                                 deleteImageIfExists(tx.imagePath)
                                 db.transactionDao().delete(tx)
+                                DriveSyncManager.markDirtyAndScheduleSync(context)
+                                withContext(Dispatchers.Main) { refreshSyncMeta() }
                             }
                         }
                     )
@@ -455,8 +486,11 @@ fun MainScreen(
                         activeList = activeList,
                         allList = allList,
                         periods = closingPeriods,
-                        isUploadingNas = isUploadingNas,
-                        onUploadNas = { triggerUploadToNas() },
+                        lastSyncAt = lastSyncAt,
+                        isDirty = isDirty,
+                        isUploadingDrive = isUploadingDrive,
+                        onRefreshDrive = { triggerUploadToDrive() },
+                        onDataChanged = { refreshSyncMeta() },
                         onPeriodsChanged = { closingPeriods = it }
                     )
                 }
@@ -493,10 +527,11 @@ fun MainScreen(
                 showPinSettingsDialog = true
             },
             onSaved = { newRole ->
-                nasRole = newRole
-                if (newRole == NasSmbSyncManager.ROLE_IN) {
+                syncRole = newRole
+                if (newRole == DriveSyncManager.ROLE_IN) {
                     viewerUnlocked = !ParserUtil.hasPin(context)
                 }
+                refreshSyncMeta()
                 showHiddenConfigDialog = false
             },
             onDismiss = { showHiddenConfigDialog = false }
@@ -613,15 +648,11 @@ fun HiddenConfigDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val initial = remember { NasSmbSyncManager.getConfig(context) }
 
-    var role by remember { mutableStateOf(initial.role) }
-    var host by remember { mutableStateOf(initial.host) }
-    var share by remember { mutableStateOf(initial.share) }
-    var path by remember { mutableStateOf(initial.path) }
-    var user by remember { mutableStateOf(initial.user) }
-    var pass by remember { mutableStateOf(initial.pass) }
-    var filename by remember { mutableStateOf(initial.filename) }
+    var role by remember { mutableStateOf(DriveSyncManager.getRole(context)) }
+    var autoSync by remember { mutableStateOf(DriveSyncManager.isAutoSyncEnabled(context)) }
+    var filename by remember { mutableStateOf(DriveSyncManager.getFilename(context)) }
+    var accountEmail by remember { mutableStateOf(DriveSyncManager.getSignedInAccount(context)?.email ?: "") }
 
     var isBusy by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf<String?>(null) }
@@ -629,23 +660,35 @@ fun HiddenConfigDialog(
     var showDeletePinVerify by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
-    fun currentConfig() = NasConfig(
-        role = role,
-        host = host,
-        share = share,
-        path = path,
-        user = user,
-        pass = pass,
-        filename = filename.ifBlank { NasSmbSyncManager.DEFAULT_FILENAME }
-    )
+    val signInLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
+        try {
+            val acc = task.getResult(ApiException::class.java)
+            accountEmail = acc?.email ?: ""
+            statusText = if (accountEmail.isNotBlank()) "Đã đăng nhập: $accountEmail" else "Đã đăng nhập Google."
+            statusIsError = false
+        } catch (e: ApiException) {
+            statusText = "Đăng nhập Google thất bại (mã ${e.statusCode})."
+            statusIsError = true
+        }
+    }
+
+    val recoverLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        statusText = "Đã quay lại từ màn hình cấp quyền. Hãy bấm Kiểm tra lại."
+        statusIsError = false
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Cấu hình ẩn (PIN & NAS SMB)") },
+        title = { Text("Cấu hình ẩn (PIN & Google Drive)") },
         text = {
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 item {
                     OutlinedButton(
@@ -661,71 +704,60 @@ fun HiddenConfigDialog(
                     Text("Mã vai trò thiết bị", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
-                            selected = role == NasSmbSyncManager.ROLE_OUT,
-                            onClick = { role = NasSmbSyncManager.ROLE_OUT },
-                            label = { Text("out (Gửi)", maxLines = 1, fontWeight = if (role == NasSmbSyncManager.ROLE_OUT) FontWeight.Bold else FontWeight.Normal) },
+                            selected = role == DriveSyncManager.ROLE_OUT,
+                            onClick = { role = DriveSyncManager.ROLE_OUT },
+                            label = { Text("out (Gửi)", maxLines = 1, fontWeight = if (role == DriveSyncManager.ROLE_OUT) FontWeight.Bold else FontWeight.Normal) },
                             colors = highContrastChipColors(Color(0xFF1565C0)),
-                            border = highContrastChipBorder(role == NasSmbSyncManager.ROLE_OUT, Color(0xFF1565C0)),
+                            border = highContrastChipBorder(role == DriveSyncManager.ROLE_OUT, Color(0xFF1565C0)),
                             modifier = Modifier.weight(1f)
                         )
                         FilterChip(
-                            selected = role == NasSmbSyncManager.ROLE_IN,
-                            onClick = { role = NasSmbSyncManager.ROLE_IN },
-                            label = { Text("in (Xem)", maxLines = 1, fontWeight = if (role == NasSmbSyncManager.ROLE_IN) FontWeight.Bold else FontWeight.Normal) },
+                            selected = role == DriveSyncManager.ROLE_IN,
+                            onClick = { role = DriveSyncManager.ROLE_IN },
+                            label = { Text("in (Xem)", maxLines = 1, fontWeight = if (role == DriveSyncManager.ROLE_IN) FontWeight.Bold else FontWeight.Normal) },
                             colors = highContrastChipColors(Color(0xFF4527A0)),
-                            border = highContrastChipBorder(role == NasSmbSyncManager.ROLE_IN, Color(0xFF4527A0)),
+                            border = highContrastChipBorder(role == DriveSyncManager.ROLE_IN, Color(0xFF4527A0)),
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
                 item {
-                    Text("Cấu hình WD My Cloud PR4100 (SMB)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Tự động đồng bộ", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                if (role == DriveSyncManager.ROLE_OUT) "Tự đẩy ngầm lên Drive khi có biến động"
+                                else "Tự tải bản mới khi mở tab Theo dõi",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(checked = autoSync, onCheckedChange = { autoSync = it })
+                    }
                 }
                 item {
-                    OutlinedTextField(
-                        value = host,
-                        onValueChange = { host = it },
-                        label = { Text("Host / IP NAS (LAN hoặc VPN)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                    Text("Tài khoản Google (appDataFolder)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        if (accountEmail.isNotBlank()) accountEmail else "Chưa đăng nhập",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (accountEmail.isNotBlank()) Color(0xFF2E7D32) else Color(0xFFC62828)
                     )
-                }
-                item {
-                    OutlinedTextField(
-                        value = share,
-                        onValueChange = { share = it },
-                        label = { Text("Tên Share (VD: Public)") },
-                        singleLine = true,
+                    Spacer(Modifier.height(4.dp))
+                    Button(
+                        enabled = !isBusy,
+                        onClick = {
+                            val client = DriveSyncManager.getSignInClient(context)
+                            client.signOut().addOnCompleteListener {
+                                signInLauncher.launch(client.signInIntent)
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                item {
-                    OutlinedTextField(
-                        value = path,
-                        onValueChange = { path = it },
-                        label = { Text("Thư mục con (VD: chitieu)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                item {
-                    OutlinedTextField(
-                        value = user,
-                        onValueChange = { user = it },
-                        label = { Text("Username SMB") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                item {
-                    OutlinedTextField(
-                        value = pass,
-                        onValueChange = { pass = it },
-                        label = { Text("Password SMB") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    ) {
+                        Text(if (accountEmail.isNotBlank()) "Đổi tài khoản Google" else "Đăng nhập Google")
+                    }
                 }
                 item {
                     OutlinedTextField(
@@ -742,21 +774,23 @@ fun HiddenConfigDialog(
                             enabled = !isBusy,
                             onClick = {
                                 isBusy = true
-                                statusText = "Đang kiểm tra kết nối..."
+                                statusText = "Đang kiểm tra kết nối Drive..."
                                 statusIsError = false
-                                val cfg = currentConfig()
                                 scope.launch {
-                                    val res = NasSmbSyncManager.testConnection(cfg)
+                                    val res = DriveSyncManager.checkConnection(context)
                                     isBusy = false
                                     statusText = res.message
                                     statusIsError = !res.success
+                                    if (res.recoverableIntent != null) {
+                                        recoverLauncher.launch(res.recoverableIntent)
+                                    }
                                 }
                             },
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Kiểm tra", maxLines = 1)
                         }
-                        if (role == NasSmbSyncManager.ROLE_OUT) {
+                        if (role == DriveSyncManager.ROLE_OUT) {
                             OutlinedButton(
                                 enabled = !isBusy,
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFC62828)),
@@ -770,7 +804,7 @@ fun HiddenConfigDialog(
                                 },
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("Xóa trên NAS", maxLines = 1)
+                                Text("Xóa trên Drive", maxLines = 1)
                             }
                         }
                     }
@@ -790,10 +824,11 @@ fun HiddenConfigDialog(
             Button(
                 enabled = !isBusy,
                 onClick = {
-                    val cfg = currentConfig()
-                    NasSmbSyncManager.saveConfig(context, cfg)
-                    Toast.makeText(context, "Đã lưu cấu hình (vai trò: ${cfg.role})", Toast.LENGTH_SHORT).show()
-                    onSaved(cfg.role)
+                    DriveSyncManager.setRole(context, role)
+                    DriveSyncManager.setAutoSyncEnabled(context, autoSync)
+                    DriveSyncManager.setFilename(context, filename)
+                    Toast.makeText(context, "Đã lưu cấu hình (vai trò: $role)", Toast.LENGTH_SHORT).show()
+                    onSaved(role)
                 }
             ) { Text("Lưu") }
         },
@@ -804,7 +839,7 @@ fun HiddenConfigDialog(
 
     if (showDeletePinVerify) {
         VerifyPinDialog(
-            title = "Xác thực PIN để xóa file NAS",
+            title = "Xác thực PIN để xóa file Drive",
             onSuccess = {
                 showDeletePinVerify = false
                 showDeleteConfirm = true
@@ -816,23 +851,25 @@ fun HiddenConfigDialog(
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("Xác nhận xóa file trên NAS") },
-            text = { Text("Bạn có chắc muốn xóa ${filename.ifBlank { NasSmbSyncManager.DEFAULT_FILENAME }} (và file .tmp nếu có) trên NAS?") },
+            title = { Text("Xác nhận xóa file trên Drive") },
+            text = { Text("Bạn có chắc muốn xóa ${filename.ifBlank { DriveSyncManager.DEFAULT_FILENAME }} trong Google Drive appDataFolder?") },
             confirmButton = {
                 Button(
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
                     onClick = {
                         showDeleteConfirm = false
-                        val cfg = currentConfig()
-                        NasSmbSyncManager.saveConfig(context, cfg)
+                        DriveSyncManager.setFilename(context, filename)
                         isBusy = true
-                        statusText = "Đang xóa file trên NAS..."
+                        statusText = "Đang xóa file trên Drive..."
                         statusIsError = false
                         scope.launch {
-                            val res = NasSmbSyncManager.deleteSnapshot(context)
+                            val res = DriveSyncManager.deleteSnapshot(context)
                             isBusy = false
                             statusText = res.message
                             statusIsError = !res.success
+                            if (res.recoverableIntent != null) {
+                                recoverLauncher.launch(res.recoverableIntent)
+                            }
                             Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
                         }
                     }
@@ -845,20 +882,60 @@ fun HiddenConfigDialog(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ViewerFollowTab() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var snapshot by remember { mutableStateOf(NasSmbSyncManager.getCachedSnapshot(context)) }
+    var snapshot by remember { mutableStateOf(DriveSyncManager.getCachedSnapshot(context)) }
     var isSyncing by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
 
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val dateTimeFmt = remember { SimpleDateFormat("HH:mm dd/MM/yyyy", Locale.getDefault()) }
     val dayFmt = remember { SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()) }
     val monthFmt = remember { SimpleDateFormat("MM/yyyy", Locale.getDefault()) }
     val todayStr = dayFmt.format(Date())
     val thisMonthStr = monthFmt.format(Date())
+
+    val recoverLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { }
+
+    val pullState = rememberPullToRefreshState()
+
+    fun syncFromDrive(force: Boolean) {
+        if (isSyncing) return
+        isSyncing = true
+        scope.launch {
+            val res = DriveSyncManager.downloadSnapshotIfNewer(context, force = force)
+            isSyncing = false
+            pullState.endRefresh()
+            if (res.success && res.snapshot != null) {
+                snapshot = res.snapshot
+            }
+            if (res.recoverableIntent != null) {
+                recoverLauncher.launch(res.recoverableIntent)
+            }
+            statusMsg = res.message
+            if (force || !res.success) {
+                Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (DriveSyncManager.isAutoSyncEnabled(context) && DriveSyncManager.getSignedInAccount(context) != null) {
+            syncFromDrive(force = false)
+        }
+    }
+
+    if (pullState.isRefreshing) {
+        LaunchedEffect(true) {
+            syncFromDrive(force = true)
+        }
+    }
 
     val txAll = snapshot?.transactions ?: emptyList()
     val initBal = snapshot?.initialBalance ?: 0L
@@ -883,50 +960,39 @@ fun ViewerFollowTab() {
         }
     }
 
-    LazyColumn(
-        contentPadding = PaddingValues(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier.fillMaxSize()
-    ) {
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
-            ) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val updatedLabel = if (snapshot != null && snapshot!!.updatedAt > 0L) {
-                        "Cập nhật từ Pixel lúc: ${dateTimeFmt.format(Date(snapshot!!.updatedAt))}"
-                    } else {
-                        "Chưa có dữ liệu đồng bộ từ NAS."
+    val statusLine = when {
+        isSyncing -> "○ Drive: Đang tải dữ liệu..."
+        snapshot != null && snapshot!!.updatedAt > 0L ->
+            "● Drive: Đã đồng bộ ${timeFmt.format(Date(snapshot!!.updatedAt))} (kéo xuống để làm mới)"
+        else -> "○ Drive: Chưa có dữ liệu (kéo xuống để tải)"
+    }
+
+    Box(modifier = Modifier.fillMaxSize().nestedScroll(pullState.nestedScrollConnection)) {
+        LazyColumn(
+            contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        statusLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = if (snapshot != null && !isSyncing) Color(0xFF2E7D32) else Color(0xFF616161)
+                    )
+                    if (snapshot != null && snapshot!!.updatedAt > 0L) {
+                        Text(
+                            "Cập nhật từ máy gửi: ${dateTimeFmt.format(Date(snapshot!!.updatedAt))}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF616161)
+                        )
                     }
-                    Text(updatedLabel, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                    Button(
-                        enabled = !isSyncing,
-                        onClick = {
-                            isSyncing = true
-                            statusMsg = null
-                            scope.launch {
-                                val res = NasSmbSyncManager.downloadSnapshot(context)
-                                isSyncing = false
-                                if (res.success && res.snapshot != null) {
-                                    snapshot = res.snapshot
-                                }
-                                statusMsg = res.message
-                                Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (isSyncing) "Đang tải..." else "Đồng bộ từ NAS")
-                    }
-                    if (statusMsg != null) {
-                        Text(statusMsg!!, style = MaterialTheme.typography.bodySmall)
+                    if (!statusMsg.isNullOrBlank()) {
+                        Text(statusMsg!!, style = MaterialTheme.typography.labelSmall, color = Color(0xFF616161))
                     }
                 }
             }
-        }
 
         item {
             Card(
@@ -1041,6 +1107,10 @@ fun ViewerFollowTab() {
                 }
             }
         }
+        PullToRefreshContainer(
+            state = pullState,
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
     }
 }
 
@@ -1447,8 +1517,11 @@ fun SummaryTab(
     activeList: List<Transaction>,
     allList: List<Transaction>,
     periods: List<ClosingPeriod>,
-    isUploadingNas: Boolean,
-    onUploadNas: () -> Unit,
+    lastSyncAt: Long,
+    isDirty: Boolean,
+    isUploadingDrive: Boolean,
+    onRefreshDrive: () -> Unit,
+    onDataChanged: () -> Unit,
     onPeriodsChanged: (List<ClosingPeriod>) -> Unit
 ) {
     val context = LocalContext.current
@@ -1459,6 +1532,31 @@ fun SummaryTab(
     var viewingPeriod by remember { mutableStateOf<ClosingPeriod?>(null) }
     var deletingPeriod by remember { mutableStateOf<ClosingPeriod?>(null) }
     var showDeleteAllPeriodsDialog by remember { mutableStateOf(false) }
+
+    val pullState = rememberPullToRefreshState()
+    LaunchedEffect(isUploadingDrive) {
+        if (!isUploadingDrive && pullState.isRefreshing) {
+            pullState.endRefresh()
+        }
+    }
+    if (pullState.isRefreshing) {
+        LaunchedEffect(true) {
+            onRefreshDrive()
+        }
+    }
+
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    val driveStatusLine = when {
+        isUploadingDrive -> "○ Drive: Đang đẩy dữ liệu..."
+        isDirty -> "○ Drive: Chờ đồng bộ... (kéo xuống để đẩy ngay)"
+        lastSyncAt > 0L -> "● Drive: Đã đồng bộ ${timeFmt.format(Date(lastSyncAt))}"
+        else -> "○ Drive: Chưa đồng bộ (kéo xuống để đẩy)"
+    }
+    val driveStatusColor = when {
+        isUploadingDrive || isDirty -> Color(0xFF616161)
+        lastSyncAt > 0L -> Color(0xFF2E7D32)
+        else -> Color(0xFF616161)
+    }
 
     // Trạng thái xác thực PIN dùng chung
     var pendingPinAction by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
@@ -1486,54 +1584,57 @@ fun SummaryTab(
 
     val currentBalance = (totalIn + initialBalance) - totalOut
 
-    LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
-            ) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("SỐ TIỀN CÒN LẠI", fontWeight = FontWeight.Bold)
-                    Text(
-                        ParserUtil.formatVnd(currentBalance),
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = if (currentBalance >= 0) Color(0xFF1B5E20) else Color(0xFFC62828)
-                    )
-                    Text("Tiền điều chỉnh tay: ${ParserUtil.formatVnd(initialBalance)}", style = MaterialTheme.typography.bodySmall)
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { runWithPin("Xác thực để điều chỉnh số dư") { showBalanceDialog = true } },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4527A0)),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Điều chỉnh", maxLines = 1)
+    Box(modifier = Modifier.fillMaxSize().nestedScroll(pullState.nestedScrollConnection)) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Text(
+                    driveStatusLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = driveStatusColor
+                )
+            }
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("SỐ TIỀN CÒN LẠI", fontWeight = FontWeight.Bold)
+                        Text(
+                            ParserUtil.formatVnd(currentBalance),
+                            style = MaterialTheme.typography.headlineMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (currentBalance >= 0) Color(0xFF1B5E20) else Color(0xFFC62828)
+                        )
+                        Text("Tiền điều chỉnh tay: ${ParserUtil.formatVnd(initialBalance)}", style = MaterialTheme.typography.bodySmall)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { runWithPin("Xác thực để điều chỉnh số dư") { showBalanceDialog = true } },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4527A0)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Điều chỉnh", maxLines = 1)
+                            }
+                            Button(
+                                onClick = { showCloseDialog = true },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE65100)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Chốt sổ", maxLines = 1)
+                            }
                         }
-                        Button(
-                            onClick = { showCloseDialog = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE65100)),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Chốt sổ", maxLines = 1)
-                        }
-                    }
-                    Button(
-                        enabled = !isUploadingNas,
-                        onClick = onUploadNas,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1565C0)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (isUploadingNas) "Đang đẩy lên NAS..." else "Đồng bộ lên NAS", maxLines = 1)
                     }
                 }
             }
-        }
 
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
@@ -1610,6 +1711,11 @@ fun SummaryTab(
                 }
             }
         }
+        }
+        PullToRefreshContainer(
+            state = pullState,
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
     }
 
     if (pendingPinAction != null) {
@@ -1688,6 +1794,8 @@ fun SummaryTab(
                         }
                         ParserUtil.setInitialBalance(context, newBalance)
                         initialBalance = newBalance
+                        DriveSyncManager.markDirtyAndScheduleSync(context)
+                        onDataChanged()
                         showBalanceDialog = false
                     }
                 ) { Text("Lưu") }
@@ -1738,6 +1846,8 @@ fun SummaryTab(
                     val nextInit = if (carryOver) currentBalance else 0L
                     ParserUtil.setInitialBalance(context, nextInit)
                     initialBalance = nextInit
+                    DriveSyncManager.markDirtyAndScheduleSync(context)
+                    onDataChanged()
                     showCloseDialog = false
                     Toast.makeText(context, "✅ Đã chốt sổ: ${newPeriod.name}", Toast.LENGTH_SHORT).show()
                 }) { Text("Xác nhận chốt sổ") }
@@ -1778,6 +1888,8 @@ fun SummaryTab(
                         val updated = periods.filterNot { it.id == p.id }
                         ParserUtil.saveClosingPeriods(context, updated)
                         onPeriodsChanged(updated)
+                        DriveSyncManager.markDirtyAndScheduleSync(context)
+                        onDataChanged()
                         deletingPeriod = null
                         Toast.makeText(context, "Đã xóa kỳ: ${p.name}", Toast.LENGTH_SHORT).show()
                     }
@@ -1818,6 +1930,8 @@ fun SummaryTab(
                         }
                         ParserUtil.saveClosingPeriods(context, emptyList())
                         onPeriodsChanged(emptyList())
+                        DriveSyncManager.markDirtyAndScheduleSync(context)
+                        onDataChanged()
                         showDeleteAllPeriodsDialog = false
                         Toast.makeText(context, "Đã xóa toàn bộ lịch sử chốt sổ", Toast.LENGTH_SHORT).show()
                     }

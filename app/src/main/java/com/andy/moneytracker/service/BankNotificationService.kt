@@ -2,6 +2,7 @@ package com.andy.moneytracker.service
 
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import com.andy.moneytracker.DriveSyncManager
 import com.andy.moneytracker.data.AppDatabase
 import com.andy.moneytracker.data.Transaction
 import com.andy.moneytracker.util.ParserUtil
@@ -15,6 +16,7 @@ class BankNotificationService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         super.onNotificationPosted(sbn)
         if (sbn == null) return
+        if (DriveSyncManager.getRole(applicationContext) == DriveSyncManager.ROLE_IN) return
 
         val allowedBanks = ParserUtil.getAllowedBanks(applicationContext)
         // Bắt buộc phải có trong danh sách đã chọn mới đọc
@@ -40,6 +42,7 @@ class BankNotificationService : NotificationListenerService() {
                     timestamp = parsed.timestamp ?: System.currentTimeMillis()
                 )
             )
+            DriveSyncManager.markDirtyAndScheduleSync(applicationContext)
         }
     }
 }

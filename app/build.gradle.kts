@@ -12,8 +12,8 @@ android {
         applicationId = "com.andy.moneytracker"
         minSdk = 26
         targetSdk = 34
-        versionCode = 11
-        versionName = "2.0"
+        versionCode = 12
+        versionName = "2.1"
     }
 
     signingConfigs {
@@ -48,16 +48,7 @@ android {
                 "META-INF/NOTICE",
                 "META-INF/NOTICE.txt",
                 "META-INF/ASL2.0",
-                "META-INF/*.kotlin_module",
-                "META-INF/INDEX.LIST",
-                "META-INF/io.netty.versions.properties",
-                "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
-                "META-INF/BCKEY.DSA",
-                "META-INF/BCKEY.SF",
-                "META-INF/BC1024KE.DSA",
-                "META-INF/BC1024KE.SF",
-                "META-INF/BC2048KE.DSA",
-                "META-INF/BC2048KE.SF"
+                "META-INF/*.kotlin_module"
             )
         }
     }
@@ -95,6 +86,9 @@ dependencies {
     // Apache POI để xuất file Excel (.xlsx) chuẩn
     implementation("org.apache.poi:poi-ooxml:5.2.5")
 
-    // SMBJ để đồng bộ thủ công 1 chiều qua NAS SMB
-    implementation("com.hierynomus:smbj:0.13.0")
+    // Google Sign-In / OAuth 2.0 cho đồng bộ Google Drive appDataFolder
+    implementation("com.google.android.gms:play-services-auth:21.2.0")
+
+    // WorkManager để tự động đẩy đồng bộ nền
+    implementation("androidx.work:work-runtime-ktx:2.9.0")
 }
