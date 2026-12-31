@@ -301,6 +301,7 @@ fun MainScreen(
     var isUploadingDrive by remember { mutableStateOf(false) }
     var lastSyncAt by remember { mutableLongStateOf(DriveSyncManager.getLastSyncAt(context)) }
     var isDirty by remember { mutableStateOf(DriveSyncManager.isDirty(context)) }
+    var pendingConflict by remember { mutableStateOf(DriveSyncManager.getPendingConflict(context)) }
     var closingPeriods by remember { mutableStateOf(ParserUtil.getClosingPeriods(context)) }
     val closedTxIds = remember(closingPeriods) { closingPeriods.flatMap { it.txIds }.toSet() }
 
@@ -316,23 +317,49 @@ fun MainScreen(
     fun refreshSyncMeta() {
         lastSyncAt = DriveSyncManager.getLastSyncAt(context)
         isDirty = DriveSyncManager.isDirty(context)
+        pendingConflict = DriveSyncManager.getPendingConflict(context)
     }
 
-    fun triggerUploadToDrive() {
+    LaunchedEffect(syncRole) {
+        if (syncRole == DriveSyncManager.ROLE_OUT) {
+            DriveSyncManager.scheduleSyncIfNeeded(context)
+            refreshSyncMeta()
+        }
+    }
+
+    fun triggerUploadToDrive(forceOverwrite: Boolean = false) {
         if (isUploadingDrive) return
+        if (DriveSyncManager.getRole(context) != DriveSyncManager.ROLE_OUT) {
+            Toast.makeText(context, "Chỉ máy vai trò \"out\" mới được đẩy dữ liệu lên Drive.", Toast.LENGTH_SHORT).show()
+            return
+        }
         isUploadingDrive = true
+        DriveSyncManager.cancelScheduledSync(context)
         scope.launch {
+            val capturedRev = DriveSyncManager.getLocalRev(context)
             val initBal = ParserUtil.getInitialBalance(context)
             val periodsNow = ParserUtil.getClosingPeriods(context)
-            val res = DriveSyncManager.uploadSnapshot(context, initBal, periodsNow, allList)
+            val res = DriveSyncManager.uploadSnapshot(
+                context = context,
+                initialBalance = initBal,
+                periods = periodsNow,
+                transactions = allList,
+                capturedRev = capturedRev,
+                forceOverwrite = forceOverwrite
+            )
             isUploadingDrive = false
             refreshSyncMeta()
             if (res.recoverableIntent != null) {
                 authRecoverLauncher.launch(res.recoverableIntent)
             }
-            val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-            val msg = if (res.success) "Đã đẩy lên Drive lúc $timeStr" else res.message
-            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            if (res.isConflict && res.conflictInfo != null) {
+                pendingConflict = res.conflictInfo
+                Toast.makeText(context, "Phát hiện xung đột trên Drive. Vui lòng xác nhận.", Toast.LENGTH_LONG).show()
+            } else {
+                val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+                val msg = if (res.success) "Đã đẩy lên Drive lúc $timeStr" else res.message
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -391,109 +418,152 @@ fun MainScreen(
             )
         },
         bottomBar = {
-            if (syncRole == DriveSyncManager.ROLE_OUT) {
-                NavigationBar {
-                    NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        icon = { Icon(Icons.Default.CallReceived, null) },
-                        label = { Text("Nhận") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        icon = { Icon(Icons.Default.CallMade, null) },
-                        label = { Text("Chuyển") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        icon = { Icon(Icons.Default.Assessment, null) },
-                        label = { Text("Tổng kết") }
-                    )
+            when (syncRole) {
+                DriveSyncManager.ROLE_OUT -> {
+                    NavigationBar {
+                        NavigationBarItem(
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                            icon = { Icon(Icons.Default.CallReceived, null) },
+                            label = { Text("Nhận") }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 1,
+                            onClick = { selectedTab = 1 },
+                            icon = { Icon(Icons.Default.CallMade, null) },
+                            label = { Text("Chuyển") }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            icon = { Icon(Icons.Default.Assessment, null) },
+                            label = { Text("Tổng kết") }
+                        )
+                    }
                 }
-            } else {
-                NavigationBar {
-                    NavigationBarItem(
-                        selected = true,
-                        onClick = {},
-                        icon = { Icon(Icons.Default.Visibility, null) },
-                        label = { Text("Theo dõi") }
-                    )
+                DriveSyncManager.ROLE_IN -> {
+                    NavigationBar {
+                        NavigationBarItem(
+                            selected = true,
+                            onClick = {},
+                            icon = { Icon(Icons.Default.Visibility, null) },
+                            label = { Text("Theo dõi") }
+                        )
+                    }
                 }
+                else -> {}
             }
         }
     ) { padding ->
         Box(modifier = Modifier.padding(padding).fillMaxSize()) {
-            if (syncRole == DriveSyncManager.ROLE_IN) {
-                if (!viewerUnlocked && ParserUtil.hasPin(context)) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            when (syncRole) {
+                DriveSyncManager.ROLE_UNSET -> {
+                    Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
-                            Text("Tab Theo dõi được bảo vệ bằng mã PIN 4 số")
-                            Button(onClick = { showViewerPinDialog = true }) {
-                                Text("Mở khóa Theo dõi")
+                            Icon(Icons.Default.Devices, contentDescription = null, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
+                            Text("Chọn vai trò thiết bị", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            Text(
+                                "Chưa cấu hình vai trò đồng bộ. Các giao dịch từ thông báo ngân hàng và ảnh chia sẻ vẫn được ghi lại cục bộ cho đến khi bạn chọn vai trò.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Button(
+                                onClick = {
+                                    DriveSyncManager.setRole(context, DriveSyncManager.ROLE_OUT)
+                                    syncRole = DriveSyncManager.ROLE_OUT
+                                    refreshSyncMeta()
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Máy gửi (out — Pixel 9 Pro)")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    DriveSyncManager.setRole(context, DriveSyncManager.ROLE_IN)
+                                    syncRole = DriveSyncManager.ROLE_IN
+                                    viewerUnlocked = !ParserUtil.hasPin(context)
+                                    refreshSyncMeta()
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Chỉ xem (in — Redmi K90 Pro Max)")
                             }
                         }
                     }
-                } else {
-                    ViewerFollowTab()
                 }
-            } else {
-                when (selectedTab) {
-                    0 -> GroupedTransactionTab(
-                        transactions = inList,
-                        color = Color(0xFF2E7D32),
-                        onUpdate = { tx ->
-                            scope.launch(Dispatchers.IO) {
-                                db.transactionDao().update(tx)
-                                DriveSyncManager.markDirtyAndScheduleSync(context)
-                                withContext(Dispatchers.Main) { refreshSyncMeta() }
-                            }
-                        },
-                        onDelete = { tx ->
-                            scope.launch(Dispatchers.IO) {
-                                deleteImageIfExists(tx.imagePath)
-                                db.transactionDao().delete(tx)
-                                DriveSyncManager.markDirtyAndScheduleSync(context)
-                                withContext(Dispatchers.Main) { refreshSyncMeta() }
+                DriveSyncManager.ROLE_IN -> {
+                    if (!viewerUnlocked && ParserUtil.hasPin(context)) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
+                                Text("Tab Theo dõi được bảo vệ bằng mã PIN 4 số")
+                                Button(onClick = { showViewerPinDialog = true }) {
+                                    Text("Mở khóa Theo dõi")
+                                }
                             }
                         }
-                    )
-                    1 -> GroupedTransactionTab(
-                        transactions = outList,
-                        color = Color(0xFFC62828),
-                        onUpdate = { tx ->
-                            scope.launch(Dispatchers.IO) {
-                                db.transactionDao().update(tx)
-                                DriveSyncManager.markDirtyAndScheduleSync(context)
-                                withContext(Dispatchers.Main) { refreshSyncMeta() }
+                    } else {
+                        ViewerFollowTab()
+                    }
+                }
+                else -> {
+                    when (selectedTab) {
+                        0 -> GroupedTransactionTab(
+                            transactions = inList,
+                            color = Color(0xFF2E7D32),
+                            onUpdate = { tx ->
+                                scope.launch(Dispatchers.IO) {
+                                    db.transactionDao().update(tx)
+                                    DriveSyncManager.markDirtyAndScheduleSync(context)
+                                    withContext(Dispatchers.Main) { refreshSyncMeta() }
+                                }
+                            },
+                            onDelete = { tx ->
+                                scope.launch(Dispatchers.IO) {
+                                    deleteImageIfExists(tx.imagePath)
+                                    db.transactionDao().delete(tx)
+                                    DriveSyncManager.markDirtyAndScheduleSync(context)
+                                    withContext(Dispatchers.Main) { refreshSyncMeta() }
+                                }
                             }
-                        },
-                        onDelete = { tx ->
-                            scope.launch(Dispatchers.IO) {
-                                deleteImageIfExists(tx.imagePath)
-                                db.transactionDao().delete(tx)
-                                DriveSyncManager.markDirtyAndScheduleSync(context)
-                                withContext(Dispatchers.Main) { refreshSyncMeta() }
+                        )
+                        1 -> GroupedTransactionTab(
+                            transactions = outList,
+                            color = Color(0xFFC62828),
+                            onUpdate = { tx ->
+                                scope.launch(Dispatchers.IO) {
+                                    db.transactionDao().update(tx)
+                                    DriveSyncManager.markDirtyAndScheduleSync(context)
+                                    withContext(Dispatchers.Main) { refreshSyncMeta() }
+                                }
+                            },
+                            onDelete = { tx ->
+                                scope.launch(Dispatchers.IO) {
+                                    deleteImageIfExists(tx.imagePath)
+                                    db.transactionDao().delete(tx)
+                                    DriveSyncManager.markDirtyAndScheduleSync(context)
+                                    withContext(Dispatchers.Main) { refreshSyncMeta() }
+                                }
                             }
-                        }
-                    )
-                    2 -> SummaryTab(
-                        db = db,
-                        activeList = activeList,
-                        allList = allList,
-                        periods = closingPeriods,
-                        lastSyncAt = lastSyncAt,
-                        isDirty = isDirty,
-                        isUploadingDrive = isUploadingDrive,
-                        onRefreshDrive = { triggerUploadToDrive() },
-                        onDataChanged = { refreshSyncMeta() },
-                        onPeriodsChanged = { closingPeriods = it }
-                    )
+                        )
+                        2 -> SummaryTab(
+                            db = db,
+                            activeList = activeList,
+                            allList = allList,
+                            periods = closingPeriods,
+                            lastSyncAt = lastSyncAt,
+                            isDirty = isDirty,
+                            isUploadingDrive = isUploadingDrive,
+                            onRefreshDrive = { triggerUploadToDrive(forceOverwrite = false) },
+                            onDataChanged = { refreshSyncMeta() },
+                            onPeriodsChanged = { closingPeriods = it }
+                        )
+                    }
                 }
             }
         }
@@ -521,11 +591,50 @@ fun MainScreen(
         )
     }
 
+    if (pendingConflict != null && syncRole == DriveSyncManager.ROLE_OUT) {
+        val conflict = pendingConflict!!
+        val remoteCountLabel = if (conflict.remoteTxCount >= 0) "${conflict.remoteTxCount} giao dịch" else "Không xác định"
+        AlertDialog(
+            onDismissRequest = { pendingConflict = null },
+            title = { Text("Xác nhận ghi đè dữ liệu Drive") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(conflict.reason, style = MaterialTheme.typography.bodySmall)
+                    Text("• Trên máy này: ${conflict.localTxCount} giao dịch", fontWeight = FontWeight.Medium)
+                    Text("• Trên Google Drive: $remoteCountLabel", fontWeight = FontWeight.Medium)
+                    Text(
+                        "Nếu tiếp tục ghi đè, app sẽ tự lưu một bản sao lưu của file Drive cũ trong thư mục nội bộ trước khi cập nhật.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF616161)
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { pendingConflict = null }
+                ) { Text("Hủy", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+                    onClick = {
+                        pendingConflict = null
+                        triggerUploadToDrive(forceOverwrite = true)
+                    }
+                ) { Text("Vẫn ghi đè") }
+            }
+        )
+    }
+
     if (showHiddenConfigDialog) {
         HiddenConfigDialog(
             onOpenPinSettings = {
                 showHiddenConfigDialog = false
                 showPinSettingsDialog = true
+            },
+            onSyncNow = {
+                showHiddenConfigDialog = false
+                triggerUploadToDrive(forceOverwrite = false)
             },
             onSaved = { newRole ->
                 syncRole = newRole
@@ -644,6 +753,7 @@ fun MainScreen(
 @Composable
 fun HiddenConfigDialog(
     onOpenPinSettings: () -> Unit,
+    onSyncNow: () -> Unit,
     onSaved: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -810,6 +920,20 @@ fun HiddenConfigDialog(
                         }
                     }
                 }
+                if (role == DriveSyncManager.ROLE_OUT) {
+                    item {
+                        Button(
+                            enabled = !isBusy,
+                            onClick = onSyncNow,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1565C0)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Đồng bộ ngay")
+                        }
+                    }
+                }
                 if (statusText != null) {
                     item {
                         Text(
@@ -822,14 +946,16 @@ fun HiddenConfigDialog(
             }
         },
         confirmButton = {
+            val roleValid = role == DriveSyncManager.ROLE_OUT || role == DriveSyncManager.ROLE_IN
             Button(
-                enabled = !isBusy,
+                enabled = !isBusy && roleValid,
                 onClick = {
-                    DriveSyncManager.setRole(context, role)
-                    DriveSyncManager.setAutoSyncEnabled(context, autoSync)
-                    DriveSyncManager.setFilename(context, filename)
-                    Toast.makeText(context, "Đã lưu cấu hình (vai trò: $role)", Toast.LENGTH_SHORT).show()
-                    onSaved(role)
+                    if (DriveSyncManager.setRole(context, role)) {
+                        DriveSyncManager.setAutoSyncEnabled(context, autoSync)
+                        DriveSyncManager.setFilename(context, filename)
+                        Toast.makeText(context, "Đã lưu cấu hình (vai trò: $role)", Toast.LENGTH_SHORT).show()
+                        onSaved(role)
+                    }
                 }
             ) { Text("Lưu") }
         },
@@ -866,6 +992,9 @@ fun HiddenConfigDialog(
                         scope.launch {
                             val res = DriveSyncManager.deleteSnapshot(context)
                             isBusy = false
+                            if (res.success) {
+                                autoSync = false
+                            }
                             statusText = res.message
                             statusIsError = !res.success
                             if (res.recoverableIntent != null) {
@@ -913,7 +1042,9 @@ fun ViewerFollowTab() {
             val res = DriveSyncManager.downloadSnapshotIfNewer(context, force = force)
             isSyncing = false
             pullState.endRefresh()
-            if (res.success && res.snapshot != null) {
+            if (res.cacheCleared) {
+                snapshot = null
+            } else if (res.success && res.snapshot != null) {
                 snapshot = res.snapshot
             }
             if (res.recoverableIntent != null) {
